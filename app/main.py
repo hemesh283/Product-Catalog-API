@@ -7,6 +7,9 @@ from app.cache import TTLCache
 from app.data import PRODUCTS
 from app.models import Product
 from app.rate_limiter import FixedWindowRateLimiter
+from contextlib import asynccontextmanager
+
+from app.db import pool, run_migrations
 
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
@@ -19,12 +22,21 @@ RATE_LIMIT_EXEMPT_PATHS = {
     f"{API_PREFIX}/redoc",
 }
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    pool.open(wait=True)
+    run_migrations()
+    yield
+    pool.close()
+    
 app = FastAPI(
     title="Mini Product Catalog API",
     docs_url=f"{API_PREFIX}/docs",
     redoc_url=f"{API_PREFIX}/redoc",
     openapi_url=f"{API_PREFIX}/openapi.json",
+    lifespan=lifespan,
 )
+
 router = APIRouter(prefix=API_PREFIX)
 cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS)
 rate_limiter = FixedWindowRateLimiter(
