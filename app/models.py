@@ -18,3 +18,11 @@ class Product(BaseModel):
     image_url: str
     created_at: datetime
     updated_at: datetime
+
+class ProductCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    category_id: int
+    description: str = Field(min_length=1)
+    price_paise: int = Field(ge=0)
+    stock: int = Field(default=0, ge=0)
+    image_url: str = Field(min_length=1, max_length=500)

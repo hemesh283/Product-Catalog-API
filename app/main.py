@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 
 from app.db import pool, run_migrations
 from app import repository
+from app.models import Product, ProductCreate
 
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
@@ -104,6 +105,18 @@ def list_products(request: Request, response: Response) -> list[Product]:
 @router.get("/products/{product_id}")
 def get_product(product_id: int, request: Request, response: Response) -> Product:
     return get_or_compute(request, response, lambda: find_product(product_id))
+
+@router.post("/products", status_code=201)
+def create_product(data: ProductCreate, response: Response) -> Product:
+    try:
+        product = repository.create_product(data)
+    except repository.CategoryNotFoundError:
+        raise HTTPException(
+            status_code=422, detail=f"Category {data.category_id} does not exist"
+        )
+    cache.clear()
+    response.headers["Location"] = f"{API_PREFIX}/products/{product.id}"
+    return product
 
 
 app.include_router(router)

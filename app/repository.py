@@ -1,5 +1,7 @@
+from psycopg.errors import ForeignKeyViolation
+
 from app.db import pool
-from app.models import Category, Product
+from app.models import Category, Product, ProductCreate
 
 PRODUCT_SELECT = """
     SELECT p.id, p.name, p.description, p.price_paise, p.stock, p.image_url,
@@ -7,7 +9,12 @@ PRODUCT_SELECT = """
            c.id AS category_id, c.name AS category_name
     FROM products p
     JOIN categories c ON c.id = p.category_id
+    WHERE p.deleted_at IS NULL
 """
+
+
+class CategoryNotFoundError(Exception):
+    pass
 
 
 def _to_product(row: dict) -> Product:
@@ -32,5 +39,22 @@ def list_products() -> list[Product]:
 
 def get_product(product_id: int) -> Product | None:
     with pool.connection() as conn:
-        row = conn.execute(PRODUCT_SELECT + " WHERE p.id = %s", (product_id,)).fetchone()
+        row = conn.execute(PRODUCT_SELECT + " AND p.id = %s", (product_id,)).fetchone()
     return _to_product(row) if row else None
+
+
+def create_product(data: ProductCreate) -> Product:
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO products (name, category_id, description, price_paise, stock, image_url)
+                VALUES (%(name)s, %(category_id)s, %(description)s,
+                        %(price_paise)s, %(stock)s, %(image_url)s)
+                RETURNING id
+                """,
+                data.model_dump(),
+            ).fetchone()
+    except ForeignKeyViolation as error:
+        raise CategoryNotFoundError(data.category_id) from error
+    return get_product(row["id"])
