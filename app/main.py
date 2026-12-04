@@ -4,12 +4,12 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.cache import TTLCache
-from app.data import PRODUCTS
 from app.models import Product
 from app.rate_limiter import FixedWindowRateLimiter
 from contextlib import asynccontextmanager
 
 from app.db import pool, run_migrations
+from app import repository
 
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
@@ -28,7 +28,7 @@ async def lifespan(app: FastAPI):
     run_migrations()
     yield
     pool.close()
-    
+
 app = FastAPI(
     title="Mini Product Catalog API",
     docs_url=f"{API_PREFIX}/docs",
@@ -86,11 +86,10 @@ def get_or_compute(request: Request, response: Response, compute: Callable):
 
 
 def find_product(product_id: int) -> Product:
-    product = PRODUCTS.get(product_id)
+    product = repository.get_product(product_id)
     if product is None:
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
-    return product
-
+    return product  
 
 @app.get("/health")
 def health() -> dict[str, str]:
@@ -99,7 +98,7 @@ def health() -> dict[str, str]:
 
 @router.get("/products")
 def list_products(request: Request, response: Response) -> list[Product]:
-    return get_or_compute(request, response, lambda: list(PRODUCTS.values()))
+    return get_or_compute(request, response, repository.list_products)
 
 
 @router.get("/products/{product_id}")

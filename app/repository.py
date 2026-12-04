@@ -1,0 +1,36 @@
+from app.db import pool
+from app.models import Category, Product
+
+PRODUCT_SELECT = """
+    SELECT p.id, p.name, p.description, p.price_paise, p.stock, p.image_url,
+           p.created_at, p.updated_at,
+           c.id AS category_id, c.name AS category_name
+    FROM products p
+    JOIN categories c ON c.id = p.category_id
+"""
+
+
+def _to_product(row: dict) -> Product:
+    return Product(
+        id=row["id"],
+        name=row["name"],
+        category=Category(id=row["category_id"], name=row["category_name"]),
+        description=row["description"],
+        price_paise=row["price_paise"],
+        stock=row["stock"],
+        image_url=row["image_url"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def list_products() -> list[Product]:
+    with pool.connection() as conn:
+        rows = conn.execute(PRODUCT_SELECT + " ORDER BY p.id").fetchall()
+    return [_to_product(row) for row in rows]
+
+
+def get_product(product_id: int) -> Product | None:
+    with pool.connection() as conn:
+        row = conn.execute(PRODUCT_SELECT + " WHERE p.id = %s", (product_id,)).fetchone()
+    return _to_product(row) if row else None
