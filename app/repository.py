@@ -58,3 +58,30 @@ def create_product(data: ProductCreate) -> Product:
     except ForeignKeyViolation as error:
         raise CategoryNotFoundError(data.category_id) from error
     return get_product(row["id"])
+
+def update_price(product_id: int, price_paise: int) -> Product | None:
+    with pool.connection() as conn:
+        row = conn.execute(
+            """
+            UPDATE products
+            SET price_paise = %s, updated_at = now()
+            WHERE id = %s AND deleted_at IS NULL
+            RETURNING id
+            """,
+            (price_paise, product_id),
+        ).fetchone()
+    return get_product(row["id"]) if row else None
+
+
+def soft_delete_product(product_id: int) -> bool:
+    with pool.connection() as conn:
+        row = conn.execute(
+            """
+            UPDATE products
+            SET deleted_at = now()
+            WHERE id = %s AND deleted_at IS NULL
+            RETURNING id
+            """,
+            (product_id,),
+        ).fetchone()
+    return row is not None

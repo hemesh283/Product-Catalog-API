@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 
 from app.db import pool, run_migrations
 from app import repository
-from app.models import Product, ProductCreate
+from app.models import Product, ProductCreate, ProductUpdate
 
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
@@ -118,5 +118,19 @@ def create_product(data: ProductCreate, response: Response) -> Product:
     response.headers["Location"] = f"{API_PREFIX}/products/{product.id}"
     return product
 
+@router.patch("/products/{product_id}")
+def update_product_price(product_id: int, data: ProductUpdate) -> Product:
+    product = repository.update_price(product_id, data.price_paise)
+    if product is None:
+        raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
+    cache.clear()
+    return product
+
+
+@router.delete("/products/{product_id}", status_code=204)
+def delete_product(product_id: int) -> None:
+    if not repository.soft_delete_product(product_id):
+        raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
+    cache.clear()
 
 app.include_router(router)
