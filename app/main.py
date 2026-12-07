@@ -4,9 +4,13 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.cache import TTLCache
-from app.data import PRODUCTS
 from app.models import Product
 from app.rate_limiter import FixedWindowRateLimiter
+from contextlib import asynccontextmanager
+
+from app.db import pool, run_migrations
+from app import repository
+from app.models import Product, ProductCreate, ProductUpdate
 
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
@@ -19,12 +23,21 @@ RATE_LIMIT_EXEMPT_PATHS = {
     f"{API_PREFIX}/redoc",
 }
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    pool.open(wait=True)
+    run_migrations()
+    yield
+    pool.close()
+
 app = FastAPI(
     title="Mini Product Catalog API",
     docs_url=f"{API_PREFIX}/docs",
     redoc_url=f"{API_PREFIX}/redoc",
     openapi_url=f"{API_PREFIX}/openapi.json",
+    lifespan=lifespan,
 )
+
 router = APIRouter(prefix=API_PREFIX)
 cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS)
 rate_limiter = FixedWindowRateLimiter(
@@ -74,11 +87,10 @@ def get_or_compute(request: Request, response: Response, compute: Callable):
 
 
 def find_product(product_id: int) -> Product:
-    product = PRODUCTS.get(product_id)
+    product = repository.get_product(product_id)
     if product is None:
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
-    return product
-
+    return product  
 
 @app.get("/health")
 def health() -> dict[str, str]:
@@ -86,13 +98,43 @@ def health() -> dict[str, str]:
 
 
 @router.get("/products")
-def list_products(request: Request, response: Response) -> list[Product]:
-    return get_or_compute(request, response, lambda: list(PRODUCTS.values()))
+def list_products(
+    request: Request, response: Response, category_id: int | None = None
+) -> list[Product]:
+    return get_or_compute(
+        request, response, lambda: repository.list_products(category_id)
+    )
 
 
 @router.get("/products/{product_id}")
 def get_product(product_id: int, request: Request, response: Response) -> Product:
     return get_or_compute(request, response, lambda: find_product(product_id))
 
+@router.post("/products", status_code=201)
+def create_product(data: ProductCreate, response: Response) -> Product:
+    try:
+        product = repository.create_product(data)
+    except repository.CategoryNotFoundError:
+        raise HTTPException(
+            status_code=422, detail=f"Category {data.category_id} does not exist"
+        )
+    cache.clear()
+    response.headers["Location"] = f"{API_PREFIX}/products/{product.id}"
+    return product
+
+@router.patch("/products/{product_id}")
+def update_product_price(product_id: int, data: ProductUpdate) -> Product:
+    product = repository.update_price(product_id, data.price_paise)
+    if product is None:
+        raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
+    cache.clear()
+    return product
+
+
+@router.delete("/products/{product_id}", status_code=204)
+def delete_product(product_id: int) -> None:
+    if not repository.soft_delete_product(product_id):
+        raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
+    cache.clear()
 
 app.include_router(router)
