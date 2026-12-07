@@ -1,9 +1,17 @@
+import os
+
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from app import main
 from app.cache import TTLCache
+from app.db import MIGRATIONS_DIR, pool, run_migrations
 from app.rate_limiter import FixedWindowRateLimiter
+
+SEED_SQL = (MIGRATIONS_DIR / "002_seed_products.sql").read_text(encoding="utf-8")
 
 
 class FakeClock:
@@ -24,8 +32,42 @@ def clock():
     return FakeClock()
 
 
+def _ensure_database_exists(url: str) -> None:
+    name = conninfo_to_dict(url)["dbname"]
+    admin_url = make_conninfo(url, dbname="postgres")
+    with psycopg.connect(admin_url, autocommit=True) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM pg_database WHERE datname = %s", (name,)
+        ).fetchone()
+        if not exists:
+            conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+
+
+@pytest.fixture(scope="session")
+def database():
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        pytest.skip("DATABASE_URL is not set. Run: docker compose run --rm test")
+    if not conninfo_to_dict(url)["dbname"].endswith("_test"):
+        raise RuntimeError("Refusing to run tests: DATABASE_URL must point at a *_test database")
+
+    _ensure_database_exists(url)
+    pool.open(wait=True)
+    run_migrations()
+    yield
+    pool.close()
+
+
 @pytest.fixture
-def client(clock, monkeypatch):
+def db(database):
+    with pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("TRUNCATE products, categories RESTART IDENTITY CASCADE")
+            conn.execute(SEED_SQL)
+
+
+@pytest.fixture
+def client(db, clock, monkeypatch):
     monkeypatch.setattr(
         main, "cache", TTLCache(ttl_seconds=main.CACHE_TTL_SECONDS, clock=clock)
     )
