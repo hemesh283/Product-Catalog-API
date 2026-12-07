@@ -1,14 +1,18 @@
 # Mini Product Catalog API
 
-A small product catalog built to learn backend and DevOps fundamentals end to end: a FastAPI service with a hand-built **TTL cache** and **fixed-window rate limiter**, a plain HTML/JS **frontend**, an **nginx reverse proxy**, and **Docker Compose** to run it all.
+A small product catalog built to learn backend and DevOps fundamentals end to end: a FastAPI service backed by **PostgreSQL**, with a hand-built **TTL cache** and **fixed-window rate limiter**, a plain HTML/JS **frontend**, an **nginx reverse proxy**, and **Docker Compose** to run it all.
 
-- **In-memory cache** with a 30-second TTL (`X-Cache: HIT` / `MISS` on every cached response)
+- **PostgreSQL storage** with migrations, foreign keys, constraints, soft delete and an index on `category_id`
+- **CRUD API**: create, list (optionally by category), read, update price, delete
+- **In-memory cache** with a 30-second TTL (`X-Cache: HIT` / `MISS`), cleared on every write
 - **Fixed-window rate limiter**: 10 requests per minute per client IP, returning `429 Too Many Requests` with a JSON body and a `Retry-After` header
-- **Frontend** that makes both features visible: cache badges, response times, a rate-limit countdown and a live "fire 11 requests" demo
+- **Frontend** that makes caching and rate limiting visible: cache badges, response times, a rate-limit countdown and a live "fire 11 requests" demo
 - **nginx** in front: serves the frontend, proxies `/api/...` to FastAPI, and passes the real client IP to the rate limiter
-- **32 pytest tests** using an injectable fake clock, so expiry and rate-limit windows are tested without waiting
+- **55 pytest tests**: unit tests plus API tests against a real PostgreSQL test database, with an injectable fake clock
 
 The goal is not complexity. It is to implement each concept correctly, understand every line, and prove the behaviour with tests.
+
+**Database design and the indexing experiment are written up in [`docs/DATABASE.md`](docs/DATABASE.md).**
 
 ---
 
@@ -16,14 +20,16 @@ The goal is not complexity. It is to implement each concept correctly, understan
 
 | Area | Details |
 | --- | --- |
-| API | `GET /api/products`, `GET /api/products/{product_id}`; `GET /health` for infrastructure only |
-| Validation | Pydantic `Product` model; non-integer ids return `422`, missing ids return `404` |
-| Caching | 30 s TTL, lazy expiration, keyed by path + query string, `X-Cache` header |
+| API | `GET/POST /api/products`, `GET/PATCH/DELETE /api/products/{id}`, `?category_id=` filter; `GET /health` for infrastructure only |
+| Database | PostgreSQL 19, `categories` + `products` with a foreign key, `CHECK` and `NOT NULL` constraints, identity primary keys, soft delete, index on `category_id` |
+| Migrations | Numbered SQL files applied once each at startup by a small runner, recorded in `schema_migrations` |
+| Validation | Pydantic request and response models; unknown request fields rejected; database constraints as a second line of defence |
+| Caching | 30 s TTL in front of the database, keyed by path + query string, whole cache cleared on any successful write |
 | Rate limiting | Fixed 60 s window, 10 requests per client IP, `429` + `Retry-After` |
 | Frontend | Product grid, detail view (hash routing), cache badge with response time, rate-limit countdown, live demo button |
-| Reverse proxy | nginx serves static files and forwards `/api/...`; the API port is never published |
-| Containers | Multi-stage API image (test and runtime targets), nginx image, Compose with health-based startup order |
-| Tests | 32 pytest tests, runnable locally or inside a Linux container |
+| Reverse proxy | nginx serves static files and forwards `/api/...`; neither the API nor the database port is published |
+| Containers | Multi-stage API image (test and runtime targets), nginx image, PostgreSQL with a named volume, Compose with health-based startup order |
+| Tests | 55 tests, run inside a container against a separate `catalog_test` database |
 
 ---
 
@@ -35,14 +41,17 @@ flowchart LR
 
     subgraph Compose["Docker Compose network (private)"]
         Nginx["web: nginx"]
-        API["api: FastAPI (port 8000, not published)"]
+        API["api: FastAPI"]
+        DB[("db: PostgreSQL")]
         Nginx -->|"/api/... (proxy_pass, X-Forwarded-For)"| API
+        API -->|"SQL over db:5432 (connection pool)"| DB
     end
 
     Nginx -->|"/, /app.js, /styles.css, /images/*"| Static["Frontend files"]
+    DB --- Volume[["named volume db-data"]]
 ```
 
-Inside the API, every request passes through the rate limiter before any route runs:
+Inside the API, every request passes through the rate limiter, then the cache, before any SQL runs:
 
 ```mermaid
 flowchart TD
@@ -50,14 +59,16 @@ flowchart TD
     RL -->|"/health, /api/docs, /api/openapi.json, /api/redoc"| Routes["Route handlers"]
     RL -->|"over 10 requests in this window"| R429["429 JSON body + Retry-After"]
     RL -->|allowed| Routes
-    Routes -->|"/api/products, /api/products/id"| GOC["get_or_compute (cache-aside)"]
+    Routes -->|"GET"| GOC["get_or_compute (cache-aside)"]
     GOC -->|"live entry"| HIT["Cached value, X-Cache: HIT"]
-    GOC -->|"missing or expired"| Data["PRODUCTS (data.py)"]
-    Data -->|found| MISS["Store in cache, X-Cache: MISS"]
-    Data -->|"not found"| NF["404, not cached"]
+    GOC -->|"missing or expired"| Repo["repository.py: SELECT ... JOIN categories"]
+    Repo -->|found| MISS["Store in cache, X-Cache: MISS"]
+    Repo -->|"not found"| NF["404, not cached"]
+    Routes -->|"POST / PATCH / DELETE"| Write["repository.py: INSERT / UPDATE"]
+    Write -->|success| Clear["cache.clear()"]
 ```
 
-**Why two services?** nginx is good at being the public entrance and serving files fast; FastAPI holds the application logic. The browser only ever talks to nginx, the API is unreachable from outside, and because the page and the API share one origin there are no CORS issues.
+**Why separate services?** nginx is good at being the public entrance and serving files fast; FastAPI holds the application logic; PostgreSQL stores the data safely on disk. The browser only ever talks to nginx. The API and the database are unreachable from outside the Compose network.
 
 ---
 
@@ -67,28 +78,42 @@ flowchart TD
 product-catalog-api/
 ├── app/
 │   ├── __init__.py
-│   ├── models.py            # Product Pydantic model
-│   ├── data.py              # 7 static products, duplicate-id guard
+│   ├── models.py            # Pydantic models: Category, Product, ProductCreate, ProductUpdate
+│   ├── db.py                # connection pool + migration runner
+│   ├── repository.py        # every SQL query lives here
 │   ├── cache.py             # TTLCache
 │   ├── rate_limiter.py      # RateLimitResult + FixedWindowRateLimiter
-│   └── main.py              # app, /api router, cache-aside helper, middleware
+│   ├── main.py              # app, lifespan, /api router, cache-aside helper, middleware
+│   └── migrations/
+│       ├── 001_create_tables.sql
+│       ├── 002_seed_products.sql
+│       ├── 003_add_soft_delete.sql
+│       └── 004_add_category_index.sql
 ├── frontend/
-│   ├── index.html           # page skeleton
+│   ├── index.html
 │   ├── styles.css
 │   ├── app.js               # fetch, rendering, hash routing, badges, countdown, demo
 │   └── images/              # 7 product images (WebP, ~160 KB total)
 ├── nginx/
 │   ├── default.conf         # static files + /api reverse proxy
-│   └── Dockerfile           # nginx image with config and frontend baked in
+│   └── Dockerfile
 ├── tests/
-│   ├── conftest.py          # FakeClock, clock and client fixtures
-│   ├── test_api.py          # 19 HTTP-level tests
+│   ├── conftest.py          # FakeClock, test database setup, truncate-and-re-seed, client
+│   ├── test_api.py          # 42 HTTP-level tests, including CRUD and the category filter
 │   ├── test_cache.py        # 7 TTLCache unit tests
 │   └── test_rate_limiter.py # 6 rate limiter unit tests
+├── scripts/
+│   ├── check_persistence.sh # proves data survives a full stack restart
+│   └── indexing_lab.sql     # reproducible EXPLAIN before/after experiment
+├── docs/
+│   ├── DATABASE.md          # database design and indexing write-up
+│   └── screenshots/
 ├── Dockerfile               # API image: base, test, runtime stages
-├── compose.yaml             # production stack: api + web
-├── compose.override.yaml    # development extras: live frontend bind mounts
+├── compose.yaml             # db, api, web, and the test service (test profile)
+├── compose.override.yaml    # development extras: live frontend, database port on 127.0.0.1:5433
+├── .env.example             # database settings template (copy to .env)
 ├── .dockerignore
+├── .gitattributes           # keeps shell scripts LF on Windows
 ├── pytest.ini
 ├── requirements.txt         # runtime dependencies
 ├── requirements-dev.txt     # runtime + test dependencies
@@ -99,108 +124,96 @@ product-catalog-api/
 
 ---
 
-## Quick start (Docker Compose)
+## Quick start
 
 Requires Docker Desktop (or Docker Engine with the Compose plugin).
 
 ```bash
 git clone https://github.com/hemesh283/Product-Catalog-API.git
 cd Product-Catalog-API
+cp .env.example .env          # then set your own POSTGRES_PASSWORD in .env
 docker compose up -d --build
 ```
 
-Open **http://localhost:8080**. Swagger UI is at **http://localhost:8080/api/docs**.
+- Open **http://localhost:8080**. Swagger UI is at **http://localhost:8080/api/docs**.
+- On first start, the API creates the tables and seeds 7 products automatically (migrations).
+- Use only letters and digits in the password: it is placed inside a URL (`DATABASE_URL`), where characters like `@`, `:` and `/` have special meanings.
 
 ```bash
-docker compose ps        # both services should show (healthy)
-docker compose logs api  # API request log
-docker compose down      # stop and remove containers and the network
+docker compose ps         # db, api and web should all show (healthy)
+docker compose logs api   # request log and "Applied migration ..." lines
+docker compose down       # stop and remove containers; the data volume is kept
+docker compose down -v    # also deletes the database volume: all data is lost
 ```
 
 ### Development vs production mode
 
-| Command | Files used | Frontend served from |
+| Command | Files used | What's different |
 | --- | --- | --- |
-| `docker compose up -d` | `compose.yaml` + `compose.override.yaml` (merged automatically) | Your live `frontend/` folder via a read-only bind mount: edit, save, refresh |
-| `docker compose -f compose.yaml up -d` | `compose.yaml` only | The files copied into the `web` image at build time |
+| `docker compose up -d` | `compose.yaml` + `compose.override.yaml` (merged automatically) | The frontend is a live, read-only bind mount (edit, save, refresh), and PostgreSQL is reachable on `127.0.0.1:5433` for local tools |
+| `docker compose -f compose.yaml up -d` | `compose.yaml` only | Frontend files come from the `web` image; no database port is published |
 
-The API has no bind mount in either mode, so after changing Python code run `docker compose up -d --build`. After editing `nginx/default.conf` in development mode, run `docker compose restart web` (nginx reads its config only at startup).
+- After changing Python code: `docker compose up -d --build` (the API has no bind mount).
+- After editing `nginx/default.conf` in development mode: `docker compose restart web`.
+- `docker compose config` prints the merged configuration Compose will use.
 
-`docker compose config` prints the merged configuration Compose will actually use.
+### Talking to the database directly
+
+```bash
+docker compose exec db psql -U catalog -d catalog
+```
+
+Useful commands inside `psql`: `\dt` (tables), `\d products` (columns, indexes, constraints), `\q` (quit).
 
 ### Startup order
 
-`web` declares `depends_on: api: condition: service_healthy`, so nginx starts only after the API's healthcheck passes. Without this, nginx fails at startup with `host not found in upstream "api"`, because it resolves `proxy_pass` hostnames once, when it starts.
-
----
-
-## Running without Docker
-
-Requires Python 3.10+ (developed on 3.14).
-
-```bash
-python -m venv .venv
-```
-
-| Shell | Activate |
-| --- | --- |
-| Windows Command Prompt | `.venv\Scripts\activate.bat` |
-| Windows PowerShell | `.\.venv\Scripts\Activate.ps1` |
-| macOS / Linux | `source .venv/bin/activate` |
-
-```bash
-python -m pip install -r requirements-dev.txt
-uvicorn app.main:app --reload
-```
-
-The API runs at http://127.0.0.1:8000 with Swagger at http://127.0.0.1:8000/api/docs. The frontend needs nginx, so use Docker Compose to see it.
-
-| Package | Why it is here |
-| --- | --- |
-| `fastapi` | Web framework: routes, validation, OpenAPI docs |
-| `uvicorn[standard]` | ASGI server; `[standard]` adds `--reload` and faster parsers |
-| `httpx` | HTTP client underneath FastAPI's `TestClient` (dev only) |
-| `pytest` | Test runner (dev only) |
+`api` waits for `db` to be healthy (`pg_isready`), and `web` waits for `api` to be healthy (`/health`). Without the second rule, nginx fails at startup with `host not found in upstream "api"`.
 
 ---
 
 ## API reference
 
-All product routes live under `/api` (changed in 2.0.0; see [Versions](#versions)).
+All product routes live under `/api`.
 
-### `GET /api/products`
-
-All 7 products. Cached for 30 seconds.
-
-### `GET /api/products/{product_id}`
-
-One product. Cached for 30 seconds per id.
+### Product shape
 
 ```json
 {
   "id": 3,
   "name": "27-inch Monitor",
+  "category": {"id": 3, "name": "Displays"},
   "description": "1440p IPS monitor with 165Hz refresh rate.",
   "price_paise": 1599900,
-  "image_url": "/images/monitor.webp"
+  "stock": 12,
+  "image_url": "/images/monitor.webp",
+  "created_at": "2026-12-04T09:10:11.825132Z",
+  "updated_at": "2026-12-04T09:10:11.825132Z"
 }
 ```
 
-- Prices are integer **paise** (₹15,999.00 = `1599900`), because floating-point numbers cannot represent money exactly. The frontend formats them with `Intl.NumberFormat("en-IN")`.
+- Prices are integer **paise** (₹15,999.00 = `1599900`); floating-point numbers can't represent money exactly.
 - `image_url` is a relative path served by nginx; the API never sends image bytes.
+- Timestamps are UTC (`Z`).
 
-### `GET /health`
+### Endpoints
 
-Liveness check, `{"status": "ok"}`. Used by Docker's healthcheck and Compose startup order. It stays at the root (not under `/api`), is exempt from rate limiting, and is **not exposed through nginx**.
+| Method and path | Body | Success | Errors |
+| --- | --- | --- | --- |
+| `GET /api/products` | | 200, all products, ordered by id | |
+| `GET /api/products?category_id=1` | | 200, products in that category (`[]` if none) | 422 if not an integer |
+| `GET /api/products/{id}` | | 200 | 404, 422 |
+| `POST /api/products` | `name`, `category_id`, `description`, `price_paise`, `stock` (default 0), `image_url` | 201 + `Location: /api/products/{id}` | 422 invalid body, unknown fields or unknown `category_id` |
+| `PATCH /api/products/{id}` | `{"price_paise": 189900}` | 200, updated product | 404, 422 (only `price_paise` is accepted) |
+| `DELETE /api/products/{id}` | | 204, no body | 404 (also when already deleted) |
+| `GET /health` | | `{"status": "ok"}` | Not exposed through nginx |
 
-### Responses
+```bash
+curl -i -X POST http://localhost:8080/api/products \
+  -H "Content-Type: application/json" \
+  -d '{"name": "HD Webcam", "category_id": 2, "description": "1080p webcam.", "price_paise": 219900, "stock": 15, "image_url": "/images/keyboard.webp"}'
+```
 
-| Status | When | Body |
-| --- | --- | --- |
-| `200` | Success | Product or list of products |
-| `404` | Valid id, but no such product | `{"detail": "Product 999 not found"}` |
-| `422` | Id is not an integer (`/api/products/abc`) | FastAPI validation error with `loc`, `msg`, `input` |
-| `429` | More than 10 requests in the current window | See below |
+The rate-limit response:
 
 ```json
 {
@@ -211,7 +224,31 @@ Liveness check, `{"status": "ok"}`. Used by Docker's healthcheck and Compose sta
 }
 ```
 
-The `429` also carries a `Retry-After: 55` header (seconds until the next window).
+with a `Retry-After: 55` header.
+
+Seeded categories: 1 Audio, 2 Peripherals, 3 Displays, 4 Storage, 5 Wearables.
+
+---
+
+## Database
+
+Full write-up, including the schema diagram and the indexing experiment: **[`docs/DATABASE.md`](docs/DATABASE.md)**.
+
+| Topic | Summary |
+| --- | --- |
+| Connection | psycopg 3 driver, a connection pool (1-5 connections) opened at startup in FastAPI's `lifespan`; `DATABASE_URL` comes from `.env` through Compose |
+| Queries | All SQL is in `app/repository.py`, always with `%s` placeholders (never string formatting), which prevents SQL injection |
+| Schema | `categories` and `products` linked by a foreign key; identity primary keys; `CHECK (price_paise >= 0)`, `CHECK (stock >= 0)`, `NOT NULL` everywhere except `deleted_at` |
+| Migrations | `app/migrations/NNN_*.sql`, applied in order at startup, each exactly once, each in its own transaction with its record in `schema_migrations` |
+| Soft delete | `DELETE` sets `deleted_at`; every read filters `deleted_at IS NULL` through one shared query |
+| Index | `idx_products_category_id` (migration 004). On a 200,000-row lab table it turned a full scan of 3,846 pages (20.9 ms) into an index scan of 1,403 pages (2.6 ms) for a rare category |
+| Persistence | Data lives in the `db-data` named volume and survives `docker compose down` |
+
+Reproduce the indexing experiment (the lab table is dropped afterwards):
+
+```bash
+docker compose exec -T db psql -U catalog -d catalog < scripts/indexing_lab.sql
+```
 
 ---
 
@@ -219,141 +256,89 @@ The `429` also carries a `Retry-After: 55` header (seconds until the next window
 
 ### Why cache, and why a TTL
 
-A cache keeps a copy of a result so the next identical request skips the work. Here the "work" is a dictionary lookup, so the cache demonstrates the pattern rather than speeding anything up; in front of a database query taking 20-50 ms it would replace that with a memory read taking microseconds. A **time to live** caps staleness: data is at most 30 seconds old. Longer TTLs mean less load but staler data; shorter TTLs mean fresher data but more load.
+A cache keeps a copy of a result so the next identical request skips the work. Here it sits in front of PostgreSQL: a HIT answers from memory without borrowing a connection or running a query. A **time to live** caps staleness at 30 seconds.
 
 ### Design
 
-- **Storage:** a dict mapping `key -> (value, expires_at)`. Storing the deadline makes the expiry check one comparison.
-- **Clock:** `time.monotonic()`, which never jumps backwards, unlike the wall clock. It is injectable, so tests pass a fake clock.
+- **Storage:** a dict mapping `key -> (value, expires_at)`.
+- **Clock:** `time.monotonic()`, injectable so tests can use a fake clock.
 - **Lazy expiration:** an expired entry is deleted when it is next read.
-- **Boundary:** expired only when `now > expires_at`, so a request at exactly 30 s is still a HIT and one at 31 s is a MISS.
-- **Fail fast:** a TTL of zero or less raises `ValueError` at startup.
+- **Boundary:** expired only when `now > expires_at`, so a request at exactly 30 s is still a HIT.
+- **Key:** path + query string, without the host. `/api/products?category_id=1` and `?category_id=2` are separate entries.
+- **No negative caching:** 404s are never stored.
 
-### Wiring: cache-aside
+### Invalidation
 
-Both product routes call `get_or_compute`:
-
-1. Build the key from the request: **path + query string**, without the host (so `localhost` and `127.0.0.1` share one entry).
-2. If there is a live entry, return it with `X-Cache: HIT`.
-3. Otherwise run the real work, store the result, and return it with `X-Cache: MISS`.
-
-The order on a MISS is **compute, store, set header**. If the lookup raises a 404, nothing is stored and no header is set, so 404s are never cached and a newly added product appears immediately.
-
-```
-t = 0 s    GET /api/products/3   ->  X-Cache: MISS   (expires at t = 30)
-t = 10 s   GET /api/products/3   ->  X-Cache: HIT
-t = 30 s   GET /api/products/3   ->  X-Cache: HIT    (boundary)
-t = 31 s   GET /api/products/3   ->  X-Cache: MISS   (expired, recomputed)
-```
+Every successful `POST`, `PATCH` or `DELETE` calls `cache.clear()`. Writes are rare and reads are frequent, so an occasional cold cache is cheap, and no list or filtered list can ever be left stale. Changes made directly in `psql` bypass this and stay invisible for up to 30 seconds.
 
 ### Three cache layers in this project
 
 | Layer | Where it lives | What it caches |
 | --- | --- | --- |
 | Browser cache | The user's browser | Images, CSS and JS, using the `ETag` and `Last-Modified` headers nginx adds to static files |
-| TTL cache | Memory of the API process | `/api/products` responses for 30 s, shared by all users |
-| nginx | n/a | Nothing: it reads static files from disk on each request |
+| TTL cache | Memory of the API process | `GET /api/products...` responses for 30 s, shared by all users |
+| PostgreSQL buffer cache | Memory of the database | Recently read table and index pages (`Buffers: shared hit` in `EXPLAIN`) |
 
 ---
 
 ## How rate limiting works
 
-### Why rate limit
-
-Without a limit, one client can send unlimited requests. Rate limiting protects against abuse and brute force, keeps the service fair, and controls cost.
-
-### The fixed-window algorithm
-
-Time is cut into fixed 60-second windows, and each client gets a counter per window. Requests 1-10 pass; request 11 onward gets `429` until the next window starts. The current window is `int(now // 60)`.
-
-```
-window 0: [0 s ......... 60 s)         window 1: [60 s ......... 120 s)
-client A: 1 2 3 ... 10 ok, 11 -> 429    counter resets -> 1 2 3 ... ok
-```
-
-### Design
+Time is cut into fixed 60-second windows, and each client IP gets a counter per window. Requests 1-10 pass; request 11 onward gets `429` until the next window starts. The current window is `int(now // 60)`.
 
 - **Storage:** one entry per client, `client_ip -> (window_id, count)`, overwritten when a new window starts.
-- **Result object:** `check()` returns `RateLimitResult(allowed, retry_after)`.
 - **`Retry-After` is rounded up** (`math.ceil`), so a client that waits exactly that long lands in the next window.
-- **Middleware:** runs before every route, so blocked requests never touch the cache or data. It **returns** a `JSONResponse(429)` rather than raising `HTTPException`, because middleware runs outside FastAPI's exception handlers.
-- **Per IP, across all routes:** `/api/products` and `/api/products/3` share one quota. Cache HITs still count.
+- **Middleware:** runs before every route, so blocked requests never touch the cache or the database. It returns a `JSONResponse(429)` rather than raising, because middleware runs outside FastAPI's exception handlers.
+- **Per IP, across all routes and methods:** reads and writes share one quota of 10.
+- **Exempt:** `/health` (Docker polls it constantly) and the docs routes (developer convenience).
 
-### Exemptions
+### Real client IPs
 
-| Path | Why |
-| --- | --- |
-| `/health` | Docker and load balancers poll it constantly; throttling it would make a healthy service look dead |
-| `/api/docs`, `/api/openapi.json`, `/api/redoc` | Developer convenience |
-
-Only requests that reach the API count. Pages, scripts and images are served by nginx and never touch the limiter.
-
----
-
-## Reverse proxy and real client IPs
-
-In `nginx/default.conf`:
-
-```nginx
-location /api/ {
-    proxy_pass http://api:8000;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $remote_addr;
-    proxy_set_header X-Forwarded-Proto $scheme;
-}
-```
-
-- `api` is the Compose service name; Docker's internal DNS resolves it.
-- **No trailing slash** after `8000`, so `/api/products/3` is forwarded unchanged. With `http://api:8000/` nginx would strip the `/api/` prefix.
-- **`X-Forwarded-For $remote_addr` overwrites** any value the client sent. nginx is the edge proxy, so appending (`$proxy_add_x_forwarded_for`) would let clients forge their IP and dodge the rate limit.
-- Uvicorn runs with `--proxy-headers --forwarded-allow-ips "*"`, so `request.client.host` becomes the forwarded IP. Trusting every sender is safe **only** because the API port is not published: nginx is the only thing that can reach it.
-
-Verified: the API logs the IP nginx saw (`172.18.0.1`, Docker's gateway when testing locally), not nginx's own container IP (`172.18.0.3`).
+nginx overwrites `X-Forwarded-For` with the IP that actually connected (`$remote_addr`), and Uvicorn runs with `--proxy-headers --forwarded-allow-ips "*"`. Trusting every sender is safe only because the API port is never published: nginx is the only thing that can reach it.
 
 ---
 
 ## Frontend
 
-Plain HTML, CSS and JavaScript, no framework. nginx serves the files; `app.js` fetches data from the API and builds the page (client-side rendering).
+Plain HTML, CSS and JavaScript, no framework. nginx serves the files; `app.js` fetches data from the API and builds the page.
 
 | Feature | How it works |
 | --- | --- |
-| Product grid | `fetch("/api/products")`, one card per product; CSS grid adapts columns to screen width |
-| Detail view | Hash routing: `/#/products/3`. The part after `#` never reaches the server; a `hashchange` listener redraws the view, and the Back button works |
-| Cache badge | Reads the `X-Cache` response header (possible because the page and API share one origin) and shows HIT or MISS with the round-trip time |
-| Rate-limit message | A `RateLimitError` carries `Retry-After`; the page counts down and reloads automatically |
-| Demo button | Sends 11 requests one after another (`await` inside a loop) and shows each status as a coloured chip |
+| Product grid | `fetch("/api/products")`, one card per product |
+| Detail view | Hash routing (`/#/products/3`): the part after `#` never reaches the server, and a `hashchange` listener redraws the view |
+| Cache badge | Reads the `X-Cache` header (possible because page and API share one origin) and shows HIT or MISS with the round-trip time |
+| Rate-limit message | Counts down from `Retry-After` and reloads automatically |
+| Demo button | Sends 11 requests one after another and shows each status |
 
-- API data is inserted with `textContent`, never `innerHTML`, so product text can never run as script (XSS prevention).
-- Product images were AI-generated (ChatGPT), renamed to lowercase names without spaces (Linux file names are case-sensitive), and converted to 600 px WebP, reducing them from 15 MB to about 160 KB.
-- The response time shown is measured in the browser from `fetch()` until the response headers arrive, so it differs slightly from DevTools' "Time" column, which also includes the body download.
+API data is inserted with `textContent`, never `innerHTML`, so product text can never run as script.
 
 ---
 
 ## Testing
 
 ```bash
-pytest -v
+docker compose run --rm --build test
 ```
 
-32 tests, under one second, no real waiting:
+55 tests, about 2 seconds, inside the `test` image on the Compose network:
 
 | File | Tests | Covers |
 | --- | --- | --- |
-| `tests/test_api.py` | 19 | Endpoints, 404, 422, old unprefixed path returns 404, MISS/HIT, expiry at 31 s, HIT at exactly 30 s, 404s not cached, 429 body and header, `Retry-After` rounding, window reset, shared limit across routes, `/health` exemption |
+| `tests/test_api.py` | 42 | Endpoints, 404/422, caching and expiry, rate limiting, create (201, `Location`, invalid bodies, unknown category), update price and `updated_at`, soft delete (hidden, still in the table, can't be updated), category filter, cache invalidation on writes, a database `CHECK` constraint bypassing the API |
 | `tests/test_cache.py` | 7 | `TTLCache` directly |
 | `tests/test_rate_limiter.py` | 6 | Limiter directly, including separate counters per client |
 
-`tests/conftest.py` defines a `FakeClock` that only moves when a test calls `clock.advance(seconds)`. The `client` fixture uses `monkeypatch` to swap in a fresh cache and rate limiter built on that clock for every test.
+- **Separate database:** tests use `catalog_test` on the same server, so they never touch your real data. It is created automatically. A guard refuses to run unless the database name ends in `_test`.
+- **Isolation:** before each test, `TRUNCATE products, categories RESTART IDENTITY CASCADE` empties the tables and resets the id counters, then the seed migration runs again. Every test starts with products 1-7, and the next new id is always 8.
+- **Fake clock:** the cache and rate limiter are replaced per test with instances using a `FakeClock`, so expiry and windows are tested without waiting.
+- **Running `pytest` in a local venv** runs the 13 unit tests and skips the 42 database tests, with a message explaining how to run them.
 
-Run the same tests inside a Linux container:
+### Persistence check
 
 ```bash
-docker build --target test -t catalog-api:test .
-docker run --rm catalog-api:test
+bash scripts/check_persistence.sh
 ```
 
-Proxy-header behaviour cannot be tested with `TestClient` (it calls the app without Uvicorn), so it was verified manually through nginx.
+Creates a product through the API, runs `docker compose down`, starts the stack again, and checks the product is still there. Prints `PASS` or `FAIL`, and soft-deletes the test product afterwards.
 
 ---
 
@@ -363,27 +348,30 @@ Proxy-header behaviour cannot be tested with `TestClient` (it calls the app with
 
 | Stage | Contents | Purpose |
 | --- | --- | --- |
-| `base` | `python:3.14-slim` + runtime dependencies | Shared and cached by both targets |
-| `test` | `base` + `httpx`, `pytest`, `tests/` | Runs the test suite |
-| `runtime` | `base` + `app/` only, non-root user, healthcheck | The image that ships |
+| `base` | `python:3.14-slim` + runtime dependencies (FastAPI, Uvicorn, psycopg, psycopg-pool) | Shared and cached by both targets |
+| `test` | `base` + `httpx`, `pytest`, `tests/` | Runs the test suite (`test` service) |
+| `runtime` | `base` + `app/` only (including migrations), non-root user, healthcheck | The image that ships |
 
 - Dependencies are installed before code is copied, so code changes reuse the cached dependency layer.
 - Runs as `appuser`; the code is owned by root, so the app cannot modify itself.
-- `--host 0.0.0.0`: inside a container, `127.0.0.1` is unreachable through port mapping.
-- One Uvicorn worker, because the cache and counters live in process memory.
+- One Uvicorn worker, because the cache and rate-limit counters live in process memory.
 
 ### Web (`nginx/Dockerfile`)
 
-`nginx:1.30.6-alpine` with `default.conf` and the `frontend/` folder copied in. The image's own `nginx.conf` already provides worker processes, connections and MIME types; `default.conf` only adds the `server` block, which is included inside its `http` block.
+`nginx:1.30.6-alpine` with `default.conf` and the `frontend/` folder copied in.
+
+### Database
+
+The official `postgres:19.0-alpine` image, unmodified. The major version is pinned because PostgreSQL's data files are not compatible across major versions.
 
 ### Published images
 
 | Version | Images |
 | --- | --- |
-| 1.0.0 | `hemesh283/product-catalog-api:1.0.0` (API only, routes at the root) |
+| 1.0.0 | `hemesh283/product-catalog-api:1.0.0` |
 | 2.0.0 | `hemesh283/product-catalog-api:2.0.0`, `hemesh283/product-catalog-web:2.0.0` |
 
-Compose names images `...:${TAG:-dev}`, so a release build is `TAG=2.0.0 docker compose build`.
+Compose names images `...:${TAG:-dev}`, so a release build is `TAG=x.y.z docker compose build`.
 
 ---
 
@@ -393,7 +381,8 @@ Compose names images `...:${TAG:-dev}`, so a release build is `TAG=2.0.0 docker 
 | --- | --- |
 | `v1.0-assignment` | Original assignment submission: API, cache, rate limiter, tests, docs |
 | `1.0.0` | Containerized API, published to Docker Hub |
-| `2.0.0` | **Breaking:** product routes moved to `/api/...`. Added frontend, nginx reverse proxy, Docker Compose, real-client-IP forwarding, local WebP images |
+| `2.0.0` | **Breaking:** product routes moved to `/api/...`. Added frontend, nginx reverse proxy, Docker Compose, real-client-IP forwarding |
+| `2.1.0` | PostgreSQL storage with migrations; create, update price and soft delete endpoints; category filter and index; tests against a real database; persistence check |
 
 ---
 
@@ -401,17 +390,20 @@ Compose names images `...:${TAG:-dev}`, so a release build is `TAG=2.0.0 docker 
 
 | Limitation | Why it happens | Production approach |
 | --- | --- | --- |
-| Burst at window edges | 10 requests at 0:59 and 10 at 1:01 all pass: up to 2x the limit in 2 seconds | Sliding window or token bucket |
-| State is per process | Cache and counters are dicts in one process; several workers or containers would each keep their own (looser limit, lower hit rate) | A shared store such as Redis |
-| Lost on restart | In-memory state disappears when the container restarts | Redis or another external store |
-| Local client IP | Behind Docker Desktop's port mapping, nginx itself sees the gateway IP, so all local users share one limit | On a real server nginx receives client connections directly; no code change needed |
-| nginx caches DNS | nginx resolves `api` once at startup; if the API container gets a new IP, nginx returns 502 until restarted | The `resolver` directive with a variable in `proxy_pass` |
-| Memory growth | Expired cache entries never read again, and clients who never return, stay in memory | Periodic sweep, LRU size cap, or Redis TTLs |
+| No authentication | Anyone who can reach the API can create, change or delete products | Require a login or API key for writes (planned next) |
+| No category endpoints | Categories exist only through the seed migration | Add CRUD for `/api/categories` |
+| No pagination | `GET /api/products` returns every product | `?limit=&offset=` or cursor-based pagination |
+| Whole-cache invalidation | Any write clears every cached response | Targeted key deletion, or a shared cache with tagging |
+| Edits outside the API stay stale | A change made in `psql` isn't seen by the cache for up to 30 s | Invalidate from database events, or shorter TTLs |
+| Migrations run on API startup | Several API replicas starting at once could race to apply the same migration | Run migrations as a separate one-off step before starting the API |
+| State is per process | Cache and rate-limit counters are dicts in one process; several workers would each keep their own | A shared store such as Redis |
+| Burst at window edges | 10 requests at 0:59 and 10 at 1:01 all pass | Sliding window or token bucket |
 | Thread safety | Plain `def` routes run in a thread pool, so the cache dict can be touched from several threads | A lock, or an external store with atomic operations |
-| Frontend refetches | Returning to the grid re-requests data the page already had, using rate-limit quota | A client-side cache in JavaScript |
-| Cache key normalisation | `?a=1&b=2` and `?b=2&a=1` are different keys | Sort query parameters when building the key |
-| Floating Python base tag | `python:3.14-slim` points to the newest 3.14 patch, so rebuilds can differ | Pin a full tag or an image digest (nginx is already pinned) |
-| No HTTPS | `localhost` has no domain to certify | Terminate TLS at nginx with a certificate (for example Let's Encrypt) when deployed |
+| nginx caches DNS | nginx resolves `api` once at startup; a new API container IP gives 502 until nginx restarts | The `resolver` directive with a variable in `proxy_pass` |
+| Local client IP | Behind Docker Desktop's port mapping, nginx sees the gateway IP, so all local users share one limit | On a real server nginx receives client connections directly |
+| No backups | The only copy of the data is the `db-data` volume | Scheduled `pg_dump` backups stored elsewhere |
+| Floating Python base tag | `python:3.14-slim` points to the newest 3.14 patch | Pin a full tag or an image digest |
+| No HTTPS | `localhost` has no domain to certify | Terminate TLS at nginx when deployed |
 
 ---
 
