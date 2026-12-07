@@ -117,3 +117,50 @@ Key decisions, and anything that broke and how it was fixed.
 - MISS was 15-20 ms slower than HIT mostly because MISSes follow idle pauses (cold CPU and network), not because of the cache work, which is a microsecond dict lookup.
 - The badge's time stops when headers arrive; DevTools' "Time" includes the body download, so they differ slightly.
 - 11 requests passed before a 429 once while clicking slowly: a window boundary passed mid-sequence (the fixed-window edge effect).
+- Forgot the WSL password; reset it with `wsl -u root` then `passwd hemesh`.
+
+## Phase 3: PostgreSQL (task: integrate a database)
+
+The task text said "Go"; the project is in FastAPI, so the database work was done in Python. The SQL, schema, indexing and `EXPLAIN` parts are the same in any language.
+
+**Decisions**
+- PostgreSQL 19 as a `db` Compose service (`postgres:19.0-alpine`), major version pinned because data files aren't compatible across major versions.
+- Data in a **named volume** (`db-data`), not a bind mount: PostgreSQL needs Linux file permissions and fast disk, which `/mnt/d` doesn't give. `down` keeps it; `down -v` deletes it.
+- Credentials in `.env` (ignored by Git and Docker); `.env.example` committed with placeholders. `DATABASE_URL` is built in `compose.yaml` from the same values.
+- Database port not published in production; `127.0.0.1:5433` in the override for local tools (5433 because a Windows PostgreSQL already uses 5432). The API always uses `db:5432`.
+- Schema: `categories` table + foreign key (normalised); `id ... GENERATED ALWAYS AS IDENTITY`; `price_paise INTEGER` kept; `VARCHAR(200)` names matched by Pydantic `max_length`; every column `NOT NULL` except `deleted_at`; `CHECK` on price and stock; `TIMESTAMPTZ` timestamps.
+- psycopg 3 with plain SQL (no ORM), so every query is visible. `psycopg[binary]` + `psycopg-pool`.
+- Own migration runner (no Alembic): numbered SQL files, `schema_migrations` record, each file and its record in one transaction, run in FastAPI `lifespan` at startup.
+- Repository layer (`app/repository.py`) holds all SQL; `data.py` deleted (the database primary key replaces the duplicate-id guard).
+- Category returned nested: `{"id": 1, "name": "Audio"}`; `stock`, `created_at`, `updated_at` included.
+- Create by `category_id`; unknown category → **422** (the URL exists; a value in the body is wrong), detected from the database's `ForeignKeyViolation` rather than a separate check.
+- `PATCH /api/products/{id}` for price only; `extra="forbid"` on request models so unknown fields are a 422 instead of being silently ignored.
+- **Soft delete** with `deleted_at`; the filter lives in the shared `PRODUCT_SELECT`, so no read can forget it.
+- Cache invalidation: clear the whole cache after any successful write.
+- Category filter `?category_id=`; unknown category → `[]`, not 404.
+- Index `idx_products_category_id` via migration 004.
+- Tests: real PostgreSQL (`catalog_test`), truncate + re-seed before each test (not transaction rollback), run in the `test` image via a Compose `profiles: ["test"]` service. `_test` name guard.
+- Persistence check as a bash script; indexing experiment as a reproducible SQL script that drops its table.
+
+**Broke / fixed / learned**
+- Docker commands failed with `npipe ... dockerDesktopLinuxEngine`: Docker Desktop wasn't running. Then `unix:///var/run/docker.sock: no such file`: WSL integration needed re-enabling plus `wsl --shutdown`.
+- Port 5432 was taken by a local PostgreSQL; published as 5433 instead.
+- Failed inserts use up ids (the identity sequence never gives numbers back), so ids have gaps: id 9 was lost to a rejected foreign key. Only failures that reach the database use an id; Pydantic rejections don't.
+- `updated_at` doesn't change by itself; `DEFAULT now()` applies only on insert, so updates set it explicitly.
+- Stale cache demonstrated: after a `psql` UPDATE, the API kept serving the old stock until the TTL expired.
+- After deleting `data.py`, the API crash-looped (`ModuleNotFoundError: app.data`) because `main.py` still imported it. `python -c "import app.main"` catches this without Docker.
+- Tests failed with `PoolClosed` until the test session opened the pool; `TestClient` without `with` never runs `lifespan`.
+- A 422 for a JSON typo (`json_invalid`) is a different failure from an unknown field (`extra_forbidden`); always read the error `type`.
+- `\d products` opened psql's pager and swallowed the next pasted commands; `\pset pager off` fixes it.
+- `CREATE TABLE ... (LIKE products INCLUDING ALL)` also copies indexes, which would spoil a "before index" measurement.
+- With 9 rows, the planner chose a Seq Scan (cost 1.11) over the index (8.15): one page is cheaper to read directly.
+- Indexing: the rare category went from a full scan of 3,846 pages (20.9 ms) to an index scan of 1,403 pages (2.6 ms); the popular-but-clustered category used a Bitmap Heap Scan over 1,205 pages (15.9 ms). Selectivity and physical clustering both decide whether an index helps.
+- Removing `WHERE p.deleted_at IS NULL` didn't break the SQL: the appended `AND p.id = %s` silently attached to the `JOIN ... ON`. String-built SQL can change meaning without an error.
+- Shell scripts need LF line endings; `.gitattributes` enforces `*.sh text eol=lf`.
+
+## To do
+
+- Rewrite `TTLCache` and `FixedWindowRateLimiter` from scratch myself and run the tests against them.
+- Study `app.js` line by line.
+- Authentication for write endpoints.
+- Mentor's experiment: Apache as the reverse proxy instead of nginx.

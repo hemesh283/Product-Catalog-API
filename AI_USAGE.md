@@ -58,19 +58,35 @@ I chose a Mermaid diagram, detailed caching and rate-limiting explanations, and 
 - **Images:** I generated them with ChatGPT. Following Claude's guidance I renamed them (catching a hidden `.png.png`), and converted them to WebP inside a throwaway Docker container (15 MB to 160 KB) after my WSL password blocked installing ImageMagick.
 - **Frontend:** Claude wrote `index.html`, `styles.css` and `app.js` step by step (grid, hash-routed detail view, cache badge, rate-limit countdown, demo button). I tested each step in the browser and DevTools, checked `ETag`/`304` behaviour with curl, investigated why MISS looked slower than HIT, and why the badge time differs from DevTools. I plan to study `app.js` line by line separately.
 
+## Phase 3: PostgreSQL
+
+The task text mentioned Go; the project is in FastAPI, so I did the database work in Python. The SQL and database concepts are the same.
+
+- **Setup:** I chose PostgreSQL as a Compose service, a named volume, credentials in `.env`, and a development-only port. I diagnosed Docker Desktop and WSL connection errors myself with Claude's explanation, and moved the published port to 5433 because my local PostgreSQL already used 5432.
+- **Schema:** I decided on a separate `categories` table with a foreign key, database-generated ids, `VARCHAR` limits, `CHECK` constraints and timestamps. I typed the first `CREATE TABLE` statements myself in `psql`, then broke every rule on purpose (negative price, missing category, own id, duplicate name, null name, deleting a used category) and read each error. That showed me failed inserts use up ids.
+- **Connection and migrations:** I chose psycopg with plain SQL over an ORM, and my own small migration runner over Alembic, after Claude compared them. Claude wrote `db.py`, the migration files and `repository.py` with explanations. I verified each migration applied exactly once, and fixed a crash loop by reading the traceback (a leftover import of the deleted `data.py`).
+- **CRUD:** I chose `category_id` input, `PATCH` for price, soft delete and clearing the whole cache on writes. Claude wrote the endpoints. I tested every status code with curl, which surfaced that two 422s can mean different things (`json_invalid` vs `extra_forbidden`), and confirmed the soft delete in `psql`.
+- **Indexing:** Claude designed the lab table so a rare and a popular category could be compared. I ran `EXPLAIN ANALYZE` before and after the index and compared scan types, pages and timings; Claude helped me interpret the Bitmap Heap Scan and why the planner ignores the index on the 9-row table. Claude turned the experiment into `scripts/indexing_lab.sql`, and I captured the screenshots in `docs/DATABASE.md`.
+- **Tests:** after Claude explained real-database tests vs fakes and truncate-and-re-seed vs rollback, I chose real PostgreSQL with truncate-and-re-seed in a `test` Compose service. Claude wrote the fixtures and 23 new tests. I mutation-tested them (removing cache invalidation, `updated_at = now()` and the soft-delete filter) and each was caught. 55 tests pass.
+- **Persistence:** Claude wrote `scripts/check_persistence.sh`; I ran it and confirmed both the row and the id counter survive a full `docker compose down` and `up`.
+- **Documentation:** Claude drafted `docs/DATABASE.md` and these doc updates from the session; I reviewed them against what we built.
+
 ## What the AI wrote vs what I wrote
 
 | Written by me | Written by Claude at my request, then reviewed and tested by me |
 | --- | --- |
-| `requirements.txt` and `.gitignore`, the duplicate-id guard in `data.py`, `image_url` updates in `data.py`, image renaming and conversion | `models.py`, `data.py`, `main.py`, `cache.py`, `rate_limiter.py`, `pytest.ini`, all test files, `Dockerfile`, `nginx/`, Compose files, `frontend/` code |
+| `requirements.txt` and `.gitignore`, the duplicate-id guard in the old `data.py`, `image_url` updates, image renaming and conversion, the first `CREATE TABLE` statements typed in `psql`, `.env` | `models.py`, `db.py`, `repository.py`, `main.py`, `cache.py`, `rate_limiter.py`, migration files, `pytest.ini`, all test files, `Dockerfile`, `nginx/`, Compose files, `frontend/` code, `scripts/`, `docs/DATABASE.md` |
 
 Product images were generated with ChatGPT.
 
+My original plan was to write `TTLCache` and `FixedWindowRateLimiter` myself. Since I had never implemented either, I asked Claude to write them with explanations instead. To make sure I own them, I will rewrite both from scratch and run the existing tests against my versions.
 
 ## How I verified everything
 
 - Ran every endpoint manually through Swagger, curl and the browser, both directly and through nginx.
 - Tested `TTLCache` and the limiter by hand with a fake clock before wiring them in.
-- Broke code on purpose (negative price, duplicate id, boundary mutations, standalone `nginx -t`) to confirm guards and tests catch problems.
-- Ran the full suite locally and inside a Linux container: 32 passed.
+- Broke code and data on purpose (negative price, duplicate id, boundary mutations, standalone `nginx -t`, database constraint violations, removing cache invalidation and soft-delete filters) to confirm guards and tests catch problems.
+- Ran the full suite inside a Linux container against a real PostgreSQL test database: 55 passed.
+- Checked the database directly in `psql`: tables, constraints, migrations, soft-deleted rows, the id sequence and query plans.
+- Ran the persistence script: data survives a full stack restart.
 - Checked container users, contents, health status, logs and published-image digests.
