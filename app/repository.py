@@ -31,9 +31,14 @@ def _to_product(row: dict) -> Product:
     )
 
 
-def list_products() -> list[Product]:
+def list_products(category_id: int | None = None) -> list[Product]:
+    query = PRODUCT_SELECT
+    params: tuple = ()
+    if category_id is not None:
+        query += " AND p.category_id = %s"
+        params = (category_id,)
     with pool.connection() as conn:
-        rows = conn.execute(PRODUCT_SELECT + " ORDER BY p.id").fetchall()
+        rows = conn.execute(query + " ORDER BY p.id", params).fetchall()
     return [_to_product(row) for row in rows]
 
 

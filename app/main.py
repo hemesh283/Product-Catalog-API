@@ -98,8 +98,12 @@ def health() -> dict[str, str]:
 
 
 @router.get("/products")
-def list_products(request: Request, response: Response) -> list[Product]:
-    return get_or_compute(request, response, repository.list_products)
+def list_products(
+    request: Request, response: Response, category_id: int | None = None
+) -> list[Product]:
+    return get_or_compute(
+        request, response, lambda: repository.list_products(category_id)
+    )
 
 
 @router.get("/products/{product_id}")
