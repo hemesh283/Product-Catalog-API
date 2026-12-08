@@ -8,6 +8,7 @@ A small product catalog built to learn backend and DevOps fundamentals end to en
 - **Fixed-window rate limiter**: 10 requests per minute per client IP, returning `429 Too Many Requests` with a JSON body and a `Retry-After` header
 - **Frontend** that makes caching and rate limiting visible: cache badges, response times, a rate-limit countdown and a live "fire 11 requests" demo
 - **nginx** in front: serves the frontend, proxies `/api/...` to FastAPI, and passes the real client IP to the rate limiter
+- **Apache** as an optional, alternative reverse proxy on port 8081, for comparing the two side by side
 - **55 pytest tests**: unit tests plus API tests against a real PostgreSQL test database, with an injectable fake clock
 
 The goal is not complexity. It is to implement each concept correctly, understand every line, and prove the behaviour with tests.
@@ -27,7 +28,7 @@ The goal is not complexity. It is to implement each concept correctly, understan
 | Caching | 30 s TTL in front of the database, keyed by path + query string, whole cache cleared on any successful write |
 | Rate limiting | Fixed 60 s window, 10 requests per client IP, `429` + `Retry-After` |
 | Frontend | Product grid, detail view (hash routing), cache badge with response time, rate-limit countdown, live demo button |
-| Reverse proxy | nginx serves static files and forwards `/api/...`; neither the API nor the database port is published |
+| Reverse proxy | nginx (default, port 8080) or Apache (optional profile, port 8081) serves static files and forwards `/api/...`; neither the API nor the database port is published |
 | Containers | Multi-stage API image (test and runtime targets), nginx image, PostgreSQL with a named volume, Compose with health-based startup order |
 | Tests | 55 tests, run inside a container against a separate `catalog_test` database |
 
@@ -97,6 +98,9 @@ product-catalog-api/
 ├── nginx/
 │   ├── default.conf         # static files + /api reverse proxy
 │   └── Dockerfile
+├── apache/
+│   ├── catalog.conf         # the same job in Apache: modules, VirtualHost, ProxyPass
+│   └── Dockerfile
 ├── tests/
 │   ├── conftest.py          # FakeClock, test database setup, truncate-and-re-seed, client
 │   ├── test_api.py          # 42 HTTP-level tests, including CRUD and the category filter
@@ -109,7 +113,7 @@ product-catalog-api/
 │   ├── DATABASE.md          # database design and indexing write-up
 │   └── screenshots/
 ├── Dockerfile               # API image: base, test, runtime stages
-├── compose.yaml             # db, api, web, and the test service (test profile)
+├── compose.yaml             # db, api, web; apache (apache profile); test (test profile)
 ├── compose.override.yaml    # development extras: live frontend, database port on 127.0.0.1:5433
 ├── .env.example             # database settings template (copy to .env)
 ├── .dockerignore
@@ -293,7 +297,7 @@ Time is cut into fixed 60-second windows, and each client IP gets a counter per 
 
 ### Real client IPs
 
-nginx overwrites `X-Forwarded-For` with the IP that actually connected (`$remote_addr`), and Uvicorn runs with `--proxy-headers --forwarded-allow-ips "*"`. Trusting every sender is safe only because the API port is never published: nginx is the only thing that can reach it.
+nginx (and Apache, once configured to) overwrites `X-Forwarded-For` with the IP that actually connected, and Uvicorn runs with `--proxy-headers --forwarded-allow-ips "*"`. Trusting every sender is safe only because the API port is never published: nginx is the only thing that can reach it.
 
 ---
 
@@ -342,6 +346,48 @@ Creates a product through the API, runs `docker compose down`, starts the stack 
 
 ---
 
+## Apache as an alternative reverse proxy
+
+Apache runs next to nginx, in front of the same API and frontend, so the two can be compared directly. It's in a Compose **profile**, so the default stack is unchanged.
+
+```bash
+docker compose --profile apache up -d --build    # nginx on 8080, Apache on 8081
+docker compose --profile apache down             # include --profile so Apache is stopped too
+```
+
+Open **http://localhost:8081** for the same site through Apache. Naming a service (`up -d apache`) starts only that service and its dependencies, so `web` would not start; use the command above to run both.
+
+### How the config differs
+
+The Apache image's default `httpd.conf` stays as it is. `apache/catalog.conf` adds only what this project needs, and `apache/Dockerfile` appends an `Include` line, because Apache doesn't load extra config files automatically the way nginx loads `conf.d/*.conf`.
+
+| Job | nginx (`nginx/default.conf`) | Apache (`apache/catalog.conf`) |
+| --- | --- | --- |
+| Enable proxying | Built in | `LoadModule proxy_module` and `proxy_http_module` |
+| Listen on port 80 | `listen 80;` | `<VirtualHost *:80>` (the default config has `Listen 80`) |
+| Serve the frontend | `root /usr/share/nginx/html;` | `DocumentRoot "/usr/local/apache2/htdocs"` |
+| Forward `/api/` unchanged | `proxy_pass http://api:8000;` (no trailing slash) | `ProxyPass "/api/" "http://api:8000/api/"` + `ProxyPassReverse` |
+| Keep the browser's `Host` | `proxy_set_header Host $host;` | `ProxyPreserveHost On` |
+| Real client IP | `proxy_set_header X-Forwarded-For $remote_addr;` | `ProxyAddHeaders Off` + `RequestHeader set X-Forwarded-For "expr=%{REMOTE_ADDR}"` |
+| Hide the version | `server_tokens off;` | `ServerTokens Prod`, `ServerSignature Off` |
+
+### What the comparison showed
+
+| Behaviour | nginx | Apache |
+| --- | --- | --- |
+| Started without the `api` container | Refuses to start: `host not found in upstream "api"` | Starts and serves the frontend; API requests get `500 Proxy Error: DNS lookup failure for: api` |
+| When it looks up `api` | Once, at startup (a recreated API with a new IP gives 502 until nginx restarts) | When a request needs it |
+| Default `X-Forwarded-For` | Only what the config sets | **Appends** the real IP after whatever the client sent |
+| Backend's `Server` header | Replaced by `Server: nginx` | Passed through if the backend sends one, otherwise `Server: Apache` |
+| Header style | Rewrites standard headers in its own capitalisation | Passes backend headers through as they are |
+| `/health` from outside | 404 | 404 |
+
+**The security finding.** With Apache's default appending, a client could send `X-Forwarded-For: 10.0.0.5` and the API received `10.0.0.5, <real IP>`. Uvicorn trusts every entry (`--forwarded-allow-ips "*"`), so it took the forged leftmost address. Sending 15 requests, each with a different forged IP, never triggered a 429: **the rate limiter was bypassed**. Through nginx, the 11th request was blocked. The fix makes Apache **overwrite** the header, like nginx, because the proxy that first receives client traffic (the edge) can't trust anything the client wrote. After the fix, the 11th request through Apache gets a 429 and the API logs only the real address.
+
+**The `Server` header.** Apache passed on `Server: uvicorn`, revealing the backend. Uvicorn now runs with `--no-server-header`, which fixes it at the source for every proxy.
+
+---
+
 ## Docker images
 
 ### API (`Dockerfile`)
@@ -355,10 +401,15 @@ Creates a product through the API, runs `docker compose down`, starts the stack 
 - Dependencies are installed before code is copied, so code changes reuse the cached dependency layer.
 - Runs as `appuser`; the code is owned by root, so the app cannot modify itself.
 - One Uvicorn worker, because the cache and rate-limit counters live in process memory.
+- `--no-server-header`, so responses never reveal that the API runs on Uvicorn.
 
 ### Web (`nginx/Dockerfile`)
 
 `nginx:1.30.6-alpine` with `default.conf` and the `frontend/` folder copied in.
+
+### Apache (`apache/Dockerfile`)
+
+`httpd:2.4.71-alpine` with `catalog.conf` added and included, and the `frontend/` folder copied in.
 
 ### Database
 
@@ -383,6 +434,7 @@ Compose names images `...:${TAG:-dev}`, so a release build is `TAG=x.y.z docker 
 | `1.0.0` | Containerized API, published to Docker Hub |
 | `2.0.0` | **Breaking:** product routes moved to `/api/...`. Added frontend, nginx reverse proxy, Docker Compose, real-client-IP forwarding |
 | `2.1.0` | PostgreSQL storage with migrations; create, update price and soft delete endpoints; category filter and index; tests against a real database; persistence check |
+| `2.2.0` | Optional Apache reverse proxy (profile `apache`, port 8081) with `X-Forwarded-For` overwriting; Uvicorn no longer sends a `Server` header |
 
 ---
 
@@ -400,7 +452,7 @@ Compose names images `...:${TAG:-dev}`, so a release build is `TAG=x.y.z docker 
 | Burst at window edges | 10 requests at 0:59 and 10 at 1:01 all pass | Sliding window or token bucket |
 | Thread safety | Plain `def` routes run in a thread pool, so the cache dict can be touched from several threads | A lock, or an external store with atomic operations |
 | nginx caches DNS | nginx resolves `api` once at startup; a new API container IP gives 502 until nginx restarts | The `resolver` directive with a variable in `proxy_pass` |
-| Local client IP | Behind Docker Desktop's port mapping, nginx sees the gateway IP, so all local users share one limit | On a real server nginx receives client connections directly |
+| Local client IP | Behind Docker Desktop's port mapping, the proxy sees the gateway IP, so all local users share one limit. nginx and Apache reach the API from the same gateway address, so requests through 8080 and 8081 share one counter too | On a real server the proxy receives client connections directly |
 | No backups | The only copy of the data is the `db-data` volume | Scheduled `pg_dump` backups stored elsewhere |
 | Floating Python base tag | `python:3.14-slim` points to the newest 3.14 patch | Pin a full tag or an image digest |
 | No HTTPS | `localhost` has no domain to certify | Terminate TLS at nginx when deployed |
