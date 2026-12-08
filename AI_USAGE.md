@@ -1,92 +1,181 @@
-# AI Usage
+# Notes
 
-This project was built as a learning exercise with AI assistance, as the assignment requires. My approach: I asked the AI to act as a mentor that explains concepts and lays out options, while I made every design decision, ran every command, and verified every behaviour myself.
+Key decisions, and anything that broke and how it was fixed.
 
-## Tools used
+## Step 1: Project setup
 
-| Tool | How it was used |
-| --- | --- |
-| Claude (Anthropic) | Mentor: explained concepts, compared options for each decision, wrote code with line-by-line explanations, reviewed my code, test output and terminal logs |
-| GitHub Copilot | Research while investigating why rate-limit windows started at `:07` past the minute |
-| ChatGPT | Generated the seven product images |
-| YouTube tutorial | Background on nginx and Docker Compose, compared against my own configuration |
+**Decisions**
+- Plain `venv` in `.venv`; four top-level pinned dependencies (`fastapi`, `uvicorn[standard]`, `httpx`, `pytest`).
+- `httpx` is needed by FastAPI's `TestClient`; it is not related to caching.
+- `uvicorn[standard]` adds `watchfiles`, which makes `--reload` work.
+- Python 3.13+ creates its own `.gitignore` inside `.venv`. I kept `.venv/` in the root `.gitignore` anyway, for people on older Python.
+- `.env` is ignored even though there are no secrets yet: `.gitignore` rules are preventive.
 
-## Ground rules I set
+**Broke / fixed**
+- `.gitignore` rule `pytest_cache/` didn't match the real folder `.pytest_cache/`. Fixed by adding the dot.
 
-- One small step at a time; no files created or commands run until I said so.
-- For each step: explain the concept, ask me how I would design it, correct me, then build.
-- I run all git and Docker commands myself; no AI attribution in commits.
-- After each step: check questions I had to answer before moving on.
-- When something felt too complex, I stopped and asked for simpler explanations and analogies before continuing.
+## Step 2: Basic endpoints
 
-## Assignment steps
+**Decisions**
+- Added `app/models.py` (not in the original plan) to keep the `Product` schema separate from the data.
+- Money is stored as `price_paise: int`, because floats can't represent money exactly (0.1 + 0.2 != 0.3).
+- `PRODUCTS` is built from a list with `{product.id: product ...}`, so a key can never mismatch its id.
+- Products are stored as `Product` instances, so bad data fails at startup (fail fast).
 
-### Step 1: Project setup
+**Broke / fixed**
+- Duplicate ids silently overwrite each other in the dict (count dropped from 7 to 6). Added a startup guard that raises `ValueError`.
+- Corrected understanding: a non-integer id returns 422 (validation), not 401 (authentication).
+- Swagger UI validates on the client side and blocks bad requests before they're sent. To test server validation, bypass it with the browser address bar or curl.
 
-I asked Claude to explain environment setup options instead of choosing for me. It explained venv vs other tools, explicit vs bundled dependencies, three ways to pin versions, and two ways to create the GitHub repo. I chose explicit packages, top-level pinning and an empty remote connected locally. I wrote `requirements.txt` and `.gitignore` myself. Claude's review caught a missing dot in `.pytest_cache/`, and I verified with `git status` that `.venv` was ignored.
+## Step 3: Caching
 
-### Step 2: Basic endpoints
+**Decisions**
+- Boundary rule: an entry is expired only when `now > expires_at`, so it's a HIT at exactly 30 seconds.
+- Cache key = path + query string, without the host, so `localhost` and `127.0.0.1` don't split the cache.
+- 404s aren't cached, and no `X-Cache` header is sent on them. This falls out of the compute -> set -> header order.
+- The cache lives in the Uvicorn process's RAM: it's lost on restart and not shared between workers.
 
-I asked Claude to explain FastAPI routing using Spring Boot comparisons and to give options for each design decision. I chose a separate `models.py`, prices as integer paise, and `Product` instances in a dict for fail-fast validation. Claude wrote the endpoint and model code with line-by-line explanations. I tested validation by breaking the data on purpose, found the silent duplicate-id overwrite through my own experiment, and wrote the duplicate-id guard myself.
+**Broke / fixed**
+- Manual cache test: a typo in the key (`/prodcuts`) made every `get` miss silently, and the expired entry stayed in memory because lazy expiry never ran on it. Lesson: cache keys must come from the code, never be typed by hand.
 
-### Step 3: Caching
+## Step 4: Rate limiting
 
-I designed the cache behaviour with Claude: `expires_at` storage, a monotonic injectable clock, lazy expiration, HIT at exactly 30 seconds, no negative caching, and keys built from path + query. I had never implemented a cache, so I asked Claude to write `TTLCache` and explain it line by line, then verified it by hand with a fake clock. That test caught a key typo of mine that caused silent misses. Claude wrote the cache-aside wiring, and I verified MISS -> HIT -> MISS with curl and browser DevTools.
+**Decisions**
+- Window id = `int(now // 60)` (floor division).
+- Storage = `client -> (window_id, count)`: one entry per client, overwritten when a new window starts.
+- `check()` returns a frozen dataclass `RateLimitResult(allowed, retry_after)`.
+- `retry_after` is rounded up with `math.ceil`.
+- Exempt paths: `/health` (required, for load balancers) and the docs routes (convenience).
+- The rate limit is per client IP across all routes, not per endpoint.
+- Middleware returns `JSONResponse(429)` directly, because an `HTTPException` raised in middleware isn't handled by FastAPI and becomes a 500.
+- Considered `X-RateLimit-*` headers; skipped them to stay within the assignment's scope.
 
-### Step 4: Rate limiting
+**Broke / fixed**
+- My first window formula (divide, subtract 1, round up) gave wrong windows at exact multiples of 60. Replaced with floor division.
+- The Windows VS Code terminal is Command Prompt, so use `cmd` syntax (`for /L`), not PowerShell's `1..11`.
+- Windows started at `:07` past the minute: `time.monotonic()` counts from an arbitrary origin. Every window is still exactly 60 s, so behaviour is correct.
+- Known leak: an entry for a client who never returns stays in `_clients` forever (seen in the manual test).
 
-I designed the limiter with Claude: floor division for window ids, `client -> (window, count)` storage so old windows overwrite themselves, a result class carrying `retry_after`, rounding `retry_after` up, and exempting `/health` and the docs routes. I asked Claude to write `FixedWindowRateLimiter` and the middleware with explanations. I verified the limiter by hand with a fake clock, then confirmed ten 200s and a 429 with curl and Swagger, and that `/health` stays available. I used GitHub Copilot to research why windows started at `:07` past the minute.
+## Step 5: Tests
 
-### Step 5: Tests
+**Decisions**
+- Inject the fake clock with `monkeypatch` (swap whole objects) rather than refactoring into an app factory.
+- `FakeClock` class with `advance()`, shared through `tests/conftest.py`.
+- `pytest.ini` sets `pythonpath = .` to fix `ModuleNotFoundError` for `app`.
+- Test isolation: `monkeypatch` swaps `main.cache` and `main.rate_limiter` for fresh instances per test and restores them afterwards. Import `main` as a module, not the names inside it, or the patch won't reach them.
 
-I chose to inject the fake clock with `monkeypatch` instead of refactoring into an app factory, after Claude compared the two. Claude wrote the fixtures and tests with explanations. A missing-fixture error taught me the difference between ERROR and FAILED. I used mutation testing (`>` to `>=`, `ceil` to `int`, `<=` to `<`) to prove each boundary test catches the bug it targets.
+**Broke / fixed**
+- All tests ERRORed with "fixture 'clock' not found": `FakeClock` and the `clock` fixture were lost through a placeholder comment in a partial snippet. Fixed by replacing the whole `conftest.py`. ERROR means setup failed; FAILED means an assertion failed.
+- Mutation testing: `<=` -> `<` makes the limit effectively 9. Only the test asserting all of requests 1-10 return 200 caught it.
+- pytest warns that Starlette's `TestClient` is moving from `httpx` to `httpx2`. Harmless with pinned versions; revisit later.
 
-### Documentation
+## Parked
 
-I chose a Mermaid diagram, detailed caching and rate-limiting explanations, and a known-limitations section. Claude drafted the README, AI_USAGE.md and NOTES.md from my saved step notes; I reviewed each section and merged in my own notes.
+- Step 6 (evidence), Step 8 (mock review), and rewriting `TTLCache` and `FixedWindowRateLimiter` myself. Containerization was started first.
 
 ## Phase 1: Docker
 
-- **Design:** I chose a slim base image, cache-friendly layer order, split requirements, an allow-list `COPY` of `app/`, a non-root user, tests in a container, and a Python-based healthcheck. Claude corrected two of my predictions: `127.0.0.1` inside a container isn't reachable through `-p`, and multiple workers would *loosen* the rate limit because each process keeps its own counters. Claude proposed the multi-stage build to reconcile "tests out of the image" with "tests run in a container."
-- **Dockerfile:** Claude wrote it with explanations. I built and ran both targets. My tag typo taught me how image names and tags work. I verified 31 tests pass on Linux, the container reports healthy, runs as `appuser`, and contains only `app/`. The logs showed every outside request arriving from `172.17.0.1`.
-- **Publishing:** Claude explained registries, image naming, access tokens, semantic versioning and version tags vs `latest`. I created the Docker Hub account and token myself, pushed `1.0.0` and `latest`, verified the published image with `--pull always` (same digest as my local image), merged through a pull request, and tagged `v1.0.0`.
+**Decisions**
+- `python:3.14-slim` base: smaller pulls and a smaller attack surface than the full image.
+- Dependencies installed before code is copied, so code changes reuse the cached dependency layer.
+- Split requirements: `requirements.txt` (runtime) and `requirements-dev.txt` (`-r requirements.txt` + `httpx`, `pytest`).
+- Multi-stage Dockerfile: `base`, `test` (runs pytest), `runtime` (ships). Tests never enter the runtime image.
+- Runtime copies only `app/` (allow-list), runs as non-root `appuser`, and has a Python-based `HEALTHCHECK` (slim has no `curl`).
+- `--host 0.0.0.0`: `127.0.0.1` inside a container is unreachable through `-p`.
+- One Uvicorn worker: each worker would have its own counters, loosening the limit to up to 40 per minute.
+- `.dockerignore` keeps `.git`, `.venv`, `.env` out of the build context. `**/` is needed to match `__pycache__` in subfolders.
+- Published `hemesh283/product-catalog-api:1.0.0` and `latest`; git tags `v1.0-assignment` (submission) and `v1.0.0` (release), merged through a pull request.
+
+**Broke / fixed**
+- Tag typo (`cataog-api-test`) made `docker run catalog-api:test` try to pull from Docker Hub ("pull access denied"). Image names must match exactly; fixed with `docker tag` and `docker rmi` (which only untags).
+- `python:3.14-slim` floats to the latest patch (3.14.10 in the image vs 3.14.7 locally). Pin a full tag or a digest for exact reproducibility.
+- Behind Docker's port mapping, every outside client appeared as `172.17.0.1`, so the rate limiter treated all users as one client.
 
 ## Phase 2: Frontend, nginx and Compose
 
-- **API changes:** I chose an `/api` prefix in FastAPI (a breaking change, so version 2.0.0), keeping `/health` at the root and unpublished. Claude wrote the router change and pointed out the `X-Forwarded-For` spoofing trap (overwrite, never append, at the edge). I updated the tests and added one proving the old path returns 404.
-- **nginx and Compose:** Claude wrote `default.conf`, the nginx Dockerfile, `compose.yaml` and `compose.override.yaml` with explanations. I ran `nginx -t` alone first and saw why startup order matters, then verified the whole stack: health-based startup, MISS/HIT through nginx, `/health` hidden, the API unreachable on 8000, and the API logging the forwarded gateway IP rather than nginx's own. When the setup felt too complex for a first attempt, I asked Claude to strip it back to the core and explain bind mounts, the two Compose files and the nginx defaults with analogies, and I proved each with experiments.
-- **Images:** I generated them with ChatGPT. Following Claude's guidance I renamed them (catching a hidden `.png.png`), and converted them to WebP inside a throwaway Docker container (15 MB to 160 KB) after my WSL password blocked installing ImageMagick.
-- **Frontend:** Claude wrote `index.html`, `styles.css` and `app.js` step by step (grid, hash-routed detail view, cache badge, rate-limit countdown, demo button). I tested each step in the browser and DevTools, checked `ETag`/`304` behaviour with curl, investigated why MISS looked slower than HIT, and why the badge time differs from DevTools. I plan to study `app.js` line by line separately.
+**Decisions**
+- Product routes moved under `/api` with an `APIRouter` (breaking change, so the release is 2.0.0). Swagger moved to `/api/docs`. A test checks that the old `/products` path returns 404.
+- `/health` stays at the root as an infrastructure endpoint and is not routed through nginx.
+- The API port is not published; nginx is the only entry point.
+- nginx overwrites `X-Forwarded-For` with `$remote_addr` (edge proxy). Uvicorn trusts forwarded headers from any IP (`*`), which is safe only because the API is unreachable except through nginx.
+- `proxy_pass http://api:8000;` has no trailing slash, so the `/api` prefix is passed through unchanged.
+- `server_tokens off` hides the nginx version.
+- Compose: `web` waits for `api` to be healthy; images named `...:${TAG:-dev}` for release builds.
+- `compose.override.yaml` adds read-only bind mounts of `frontend/` and `default.conf` for development; `-f compose.yaml` runs production mode with only the copied files.
+- nginx pinned to `1.30.6-alpine`.
+- Images AI-generated, renamed to lowercase without spaces, converted to 600 px WebP inside a throwaway Alpine container (15 MB -> 160 KB). Originals kept outside the repo.
+- Frontend: plain HTML/CSS/JS, `textContent` for API data (XSS safety), hash routing with real links (Back button works), `X-Cache` badge (readable because same origin), `RateLimitError` with a `Retry-After` countdown, sequential 11-request demo.
 
-## Phase 3: PostgreSQL
+**Broke / fixed / learned**
+- `nginx -t` in a standalone container failed with `host not found in upstream "api"`: nginx resolves `proxy_pass` hosts at startup. This is why `depends_on: service_healthy` matters.
+- Proxy headers verified: the API logs the gateway IP `172.18.0.1`, not nginx's container IP `172.18.0.3`. The `:0` port appears because `X-Forwarded-For` carries no port.
+- Only requests that reach the API count toward the rate limit; static files and nginx 404s don't.
+- `earbuds.png.png`: Windows Explorer hides extensions. Turned on "File name extensions".
+- `nginx -v` in WSL said "not found": nginx lives inside the image, not on the laptop. Use `docker compose exec web nginx -v`.
+- `docker compose config` without `-f` always shows the merged files, even while production mode is running.
+- The API has no bind mount, so Python changes need `docker compose up -d --build`.
+- MISS was 15-20 ms slower than HIT mostly because MISSes follow idle pauses (cold CPU and network), not because of the cache work, which is a microsecond dict lookup.
+- The badge's time stops when headers arrive; DevTools' "Time" includes the body download, so they differ slightly.
+- 11 requests passed before a 429 once while clicking slowly: a window boundary passed mid-sequence (the fixed-window edge effect).
+- Forgot the WSL password; reset it with `wsl -u root` then `passwd hemesh`.
 
-The task text mentioned Go; the project is in FastAPI, so I did the database work in Python. The SQL and database concepts are the same.
+## Phase 3: PostgreSQL (task: integrate a database)
 
-- **Setup:** I chose PostgreSQL as a Compose service, a named volume, credentials in `.env`, and a development-only port. I diagnosed Docker Desktop and WSL connection errors myself with Claude's explanation, and moved the published port to 5433 because my local PostgreSQL already used 5432.
-- **Schema:** I decided on a separate `categories` table with a foreign key, database-generated ids, `VARCHAR` limits, `CHECK` constraints and timestamps. I typed the first `CREATE TABLE` statements myself in `psql`, then broke every rule on purpose (negative price, missing category, own id, duplicate name, null name, deleting a used category) and read each error. That showed me failed inserts use up ids.
-- **Connection and migrations:** I chose psycopg with plain SQL over an ORM, and my own small migration runner over Alembic, after Claude compared them. Claude wrote `db.py`, the migration files and `repository.py` with explanations. I verified each migration applied exactly once, and fixed a crash loop by reading the traceback (a leftover import of the deleted `data.py`).
-- **CRUD:** I chose `category_id` input, `PATCH` for price, soft delete and clearing the whole cache on writes. Claude wrote the endpoints. I tested every status code with curl, which surfaced that two 422s can mean different things (`json_invalid` vs `extra_forbidden`), and confirmed the soft delete in `psql`.
-- **Indexing:** Claude designed the lab table so a rare and a popular category could be compared. I ran `EXPLAIN ANALYZE` before and after the index and compared scan types, pages and timings; Claude helped me interpret the Bitmap Heap Scan and why the planner ignores the index on the 9-row table. Claude turned the experiment into `scripts/indexing_lab.sql`, and I captured the screenshots in `docs/DATABASE.md`.
-- **Tests:** after Claude explained real-database tests vs fakes and truncate-and-re-seed vs rollback, I chose real PostgreSQL with truncate-and-re-seed in a `test` Compose service. Claude wrote the fixtures and 23 new tests. I mutation-tested them (removing cache invalidation, `updated_at = now()` and the soft-delete filter) and each was caught. 55 tests pass.
-- **Persistence:** Claude wrote `scripts/check_persistence.sh`; I ran it and confirmed both the row and the id counter survive a full `docker compose down` and `up`.
-- **Documentation:** Claude drafted `docs/DATABASE.md` and these doc updates from the session; I reviewed them against what we built.
+The task text said "Go"; the project is in FastAPI, so the database work was done in Python. The SQL, schema, indexing and `EXPLAIN` parts are the same in any language.
 
-## What the AI wrote vs what I wrote
+**Decisions**
+- PostgreSQL 19 as a `db` Compose service (`postgres:19.0-alpine`), major version pinned because data files aren't compatible across major versions.
+- Data in a **named volume** (`db-data`), not a bind mount: PostgreSQL needs Linux file permissions and fast disk, which `/mnt/d` doesn't give. `down` keeps it; `down -v` deletes it.
+- Credentials in `.env` (ignored by Git and Docker); `.env.example` committed with placeholders. `DATABASE_URL` is built in `compose.yaml` from the same values.
+- Database port not published in production; `127.0.0.1:5433` in the override for local tools (5433 because a Windows PostgreSQL already uses 5432). The API always uses `db:5432`.
+- Schema: `categories` table + foreign key (normalised); `id ... GENERATED ALWAYS AS IDENTITY`; `price_paise INTEGER` kept; `VARCHAR(200)` names matched by Pydantic `max_length`; every column `NOT NULL` except `deleted_at`; `CHECK` on price and stock; `TIMESTAMPTZ` timestamps.
+- psycopg 3 with plain SQL (no ORM), so every query is visible. `psycopg[binary]` + `psycopg-pool`.
+- Own migration runner (no Alembic): numbered SQL files, `schema_migrations` record, each file and its record in one transaction, run in FastAPI `lifespan` at startup.
+- Repository layer (`app/repository.py`) holds all SQL; `data.py` deleted (the database primary key replaces the duplicate-id guard).
+- Category returned nested: `{"id": 1, "name": "Audio"}`; `stock`, `created_at`, `updated_at` included.
+- Create by `category_id`; unknown category → **422** (the URL exists; a value in the body is wrong), detected from the database's `ForeignKeyViolation` rather than a separate check.
+- `PATCH /api/products/{id}` for price only; `extra="forbid"` on request models so unknown fields are a 422 instead of being silently ignored.
+- **Soft delete** with `deleted_at`; the filter lives in the shared `PRODUCT_SELECT`, so no read can forget it.
+- Cache invalidation: clear the whole cache after any successful write.
+- Category filter `?category_id=`; unknown category → `[]`, not 404.
+- Index `idx_products_category_id` via migration 004.
+- Tests: real PostgreSQL (`catalog_test`), truncate + re-seed before each test (not transaction rollback), run in the `test` image via a Compose `profiles: ["test"]` service. `_test` name guard.
+- Persistence check as a bash script; indexing experiment as a reproducible SQL script that drops its table.
 
-| Written by me | Written by Claude at my request, then reviewed and tested by me |
-| --- | --- |
-| `requirements.txt` and `.gitignore`, the duplicate-id guard in the old `data.py`, `image_url` updates, image renaming and conversion, the first `CREATE TABLE` statements typed in `psql`, `.env` | `models.py`, `db.py`, `repository.py`, `main.py`, `cache.py`, `rate_limiter.py`, migration files, `pytest.ini`, all test files, `Dockerfile`, `nginx/`, Compose files, `frontend/` code, `scripts/`, `docs/DATABASE.md` |
+**Broke / fixed / learned**
+- Docker commands failed with `npipe ... dockerDesktopLinuxEngine`: Docker Desktop wasn't running. Then `unix:///var/run/docker.sock: no such file`: WSL integration needed re-enabling plus `wsl --shutdown`.
+- Port 5432 was taken by a local PostgreSQL; published as 5433 instead.
+- Failed inserts use up ids (the identity sequence never gives numbers back), so ids have gaps: id 9 was lost to a rejected foreign key. Only failures that reach the database use an id; Pydantic rejections don't.
+- `updated_at` doesn't change by itself; `DEFAULT now()` applies only on insert, so updates set it explicitly.
+- Stale cache demonstrated: after a `psql` UPDATE, the API kept serving the old stock until the TTL expired.
+- After deleting `data.py`, the API crash-looped (`ModuleNotFoundError: app.data`) because `main.py` still imported it. `python -c "import app.main"` catches this without Docker.
+- Tests failed with `PoolClosed` until the test session opened the pool; `TestClient` without `with` never runs `lifespan`.
+- A 422 for a JSON typo (`json_invalid`) is a different failure from an unknown field (`extra_forbidden`); always read the error `type`.
+- `\d products` opened psql's pager and swallowed the next pasted commands; `\pset pager off` fixes it.
+- `CREATE TABLE ... (LIKE products INCLUDING ALL)` also copies indexes, which would spoil a "before index" measurement.
+- With 9 rows, the planner chose a Seq Scan (cost 1.11) over the index (8.15): one page is cheaper to read directly.
+- Indexing: the rare category went from a full scan of 3,846 pages (20.9 ms) to an index scan of 1,403 pages (2.6 ms); the popular-but-clustered category used a Bitmap Heap Scan over 1,205 pages (15.9 ms). Selectivity and physical clustering both decide whether an index helps.
+- Removing `WHERE p.deleted_at IS NULL` didn't break the SQL: the appended `AND p.id = %s` silently attached to the `JOIN ... ON`. String-built SQL can change meaning without an error.
+- Shell scripts need LF line endings; `.gitattributes` enforces `*.sh text eol=lf`.
 
-Product images were generated with ChatGPT.
+## Phase 4: Apache as an alternative reverse proxy (mentor's experiment)
 
-My original plan was to write `TTLCache` and `FixedWindowRateLimiter` myself. Since I had never implemented either, I asked Claude to write them with explanations instead. To make sure I own them, I will rewrite both from scratch and run the existing tests against my versions.
+**Decisions**
+- Apache runs next to nginx as a separate `apache` service on port 8081, in a Compose profile, so the default stack is unchanged and the experiment can be merged.
+- Kept the image's default `httpd.conf` and added one small `apache/catalog.conf`, mirroring the nginx setup. Apache needs an explicit `Include` line (appended in the Dockerfile); nginx's main config already includes `conf.d/*.conf`.
+- Proxying needs `mod_proxy` and `mod_proxy_http` loaded with `LoadModule`; nginx has it built in.
+- `ProxyPass "/api/" "http://api:8000/api/"` keeps the path unchanged, the equivalent of nginx's `proxy_pass` without a trailing slash.
+- Apache must overwrite `X-Forwarded-For`: `ProxyAddHeaders Off` + `RequestHeader set X-Forwarded-For "expr=%{REMOTE_ADDR}"` (`mod_headers`, loaded only if not already loaded).
+- `Server: uvicorn` leak fixed at the source with Uvicorn's `--no-server-header`, rather than per proxy.
+- Pinned `httpd:2.4.71-alpine`.
 
-## How I verified everything
+**Broke / fixed / learned**
+- Without `api`, Apache still starts and serves static files; API requests get `500 Proxy Error: DNS lookup failure for: api`. nginx refuses to start. Apache looks hosts up per request; nginx once at startup.
+- My prediction was that Apache overwrites `X-Forwarded-For`. It appends. With Uvicorn trusting `*`, the forged leftmost address won, and 15 requests with forged IPs never hit a 429: a full rate-limit bypass. After the fix, request 11 got a 429 and only `172.18.0.1` was logged.
+- Appending is correct for a proxy behind another trusted proxy; the edge proxy must overwrite.
+- Apache passes the backend's `Server` header through; with no backend header it sends its own `Server: Apache`.
+- Apache passes backend headers through in their original lowercase; nginx rewrites them.
+- nginx and Apache reach the API from the same gateway IP locally, so they share one rate-limit counter.
+- `docker compose --profile apache up -d apache` started only Apache and its dependencies (`api`, `db`), not `web`, so port 8080 refused connections. Naming a service limits `up` to it and its dependencies.
+- A rebuild didn't pick up the new `CMD`: the running container's command (`docker inspect ... .Config.Cmd`) lacked the flag although the saved Dockerfile had it. Debugging order: saved file, running config, `ps`, then `curl -i` without `-s`.
 
-- Ran every endpoint manually through Swagger, curl and the browser, both directly and through nginx.
-- Tested `TTLCache` and the limiter by hand with a fake clock before wiring them in.
-- Broke code and data on purpose (negative price, duplicate id, boundary mutations, standalone `nginx -t`, database constraint violations, removing cache invalidation and soft-delete filters) to confirm guards and tests catch problems.
-- Ran the full suite inside a Linux container against a real PostgreSQL test database: 55 passed.
-- Checked the database directly in `psql`: tables, constraints, migrations, soft-deleted rows, the id sequence and query plans.
-- Ran the persistence script: data survives a full stack restart.
-- Checked container users, contents, health status, logs and published-image digests.

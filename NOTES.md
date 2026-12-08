@@ -158,9 +158,29 @@ The task text said "Go"; the project is in FastAPI, so the database work was don
 - Removing `WHERE p.deleted_at IS NULL` didn't break the SQL: the appended `AND p.id = %s` silently attached to the `JOIN ... ON`. String-built SQL can change meaning without an error.
 - Shell scripts need LF line endings; `.gitattributes` enforces `*.sh text eol=lf`.
 
+## Phase 4: Apache as an alternative reverse proxy (mentor's experiment)
+
+**Decisions**
+- Apache runs next to nginx as a separate `apache` service on port 8081, in a Compose profile, so the default stack is unchanged and the experiment can be merged.
+- Kept the image's default `httpd.conf` and added one small `apache/catalog.conf`, mirroring the nginx setup. Apache needs an explicit `Include` line (appended in the Dockerfile); nginx's main config already includes `conf.d/*.conf`.
+- Proxying needs `mod_proxy` and `mod_proxy_http` loaded with `LoadModule`; nginx has it built in.
+- `ProxyPass "/api/" "http://api:8000/api/"` keeps the path unchanged, the equivalent of nginx's `proxy_pass` without a trailing slash.
+- Apache must overwrite `X-Forwarded-For`: `ProxyAddHeaders Off` + `RequestHeader set X-Forwarded-For "expr=%{REMOTE_ADDR}"` (`mod_headers`, loaded only if not already loaded).
+- `Server: uvicorn` leak fixed at the source with Uvicorn's `--no-server-header`, rather than per proxy.
+- Pinned `httpd:2.4.71-alpine`.
+
+**Broke / fixed / learned**
+- Without `api`, Apache still starts and serves static files; API requests get `500 Proxy Error: DNS lookup failure for: api`. nginx refuses to start. Apache looks hosts up per request; nginx once at startup.
+- My prediction was that Apache overwrites `X-Forwarded-For`. It appends. With Uvicorn trusting `*`, the forged leftmost address won, and 15 requests with forged IPs never hit a 429: a full rate-limit bypass. After the fix, request 11 got a 429 and only `172.18.0.1` was logged.
+- Appending is correct for a proxy behind another trusted proxy; the edge proxy must overwrite.
+- Apache passes the backend's `Server` header through; with no backend header it sends its own `Server: Apache`.
+- Apache passes backend headers through in their original lowercase; nginx rewrites them.
+- nginx and Apache reach the API from the same gateway IP locally, so they share one rate-limit counter.
+- `docker compose --profile apache up -d apache` started only Apache and its dependencies (`api`, `db`), not `web`, so port 8080 refused connections. Naming a service limits `up` to it and its dependencies.
+- A rebuild didn't pick up the new `CMD`: the running container's command (`docker inspect ... .Config.Cmd`) lacked the flag although the saved Dockerfile had it. Debugging order: saved file, running config, `ps`, then `curl -i` without `-s`.
+
 ## To do
 
 - Rewrite `TTLCache` and `FixedWindowRateLimiter` from scratch myself and run the tests against them.
 - Study `app.js` line by line.
 - Authentication for write endpoints.
-- Mentor's experiment: Apache as the reverse proxy instead of nginx.

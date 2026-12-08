@@ -58,5 +58,23 @@ services:
       db:
         condition: service_healthy
 
+  apache:
+    build:
+      context: .
+      dockerfile: apache/Dockerfile
+    image: hemesh283/product-catalog-apache:${TAG:-dev}
+    profiles: ["apache"]
+    restart: unless-stopped
+    ports:
+      - "8081:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
 volumes:
   db-data:
