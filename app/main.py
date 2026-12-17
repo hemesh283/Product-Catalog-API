@@ -1,19 +1,23 @@
-from typing import Callable
-
-from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
-
-from app.cache import TTLCache
-from app.models import Product
-from app.rate_limiter import FixedWindowRateLimiter
 from contextlib import asynccontextmanager
+from typing import Annotated, Callable
 
-from app.db import pool, run_migrations
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.security import OAuth2PasswordRequestForm
+
 from app import repository
-from app.models import Product, ProductCreate, ProductUpdate
-
-from app.models import Product, ProductCreate, ProductUpdate, User, UserCreate
-from app.security import hash_password
+from app.cache import TTLCache
+from app.db import pool, run_migrations
+from app.models import Product, ProductCreate, ProductUpdate, Token, User, UserCreate
+from app.rate_limiter import FixedWindowRateLimiter
+from app.security import (
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    DUMMY_HASH,
+    JWT_SECRET,
+    create_access_token,
+    hash_password,
+    verify_password,
+)
 
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
@@ -26,12 +30,16 @@ RATE_LIMIT_EXEMPT_PATHS = {
     f"{API_PREFIX}/redoc",
 }
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if len(JWT_SECRET) < 32:
+        raise RuntimeError("JWT_SECRET must be set to a random value of at least 32 characters")
     pool.open(wait=True)
     run_migrations()
     yield
     pool.close()
+
 
 app = FastAPI(
     title="Mini Product Catalog API",
@@ -40,7 +48,6 @@ app = FastAPI(
     openapi_url=f"{API_PREFIX}/openapi.json",
     lifespan=lifespan,
 )
-
 router = APIRouter(prefix=API_PREFIX)
 auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
 cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS)
@@ -94,12 +101,15 @@ def find_product(product_id: int) -> Product:
     product = repository.get_product(product_id)
     if product is None:
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
-    return product  
+    return product
+
 
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
+
+# ---------- Products ----------
 
 @router.get("/products")
 def list_products(
@@ -114,6 +124,7 @@ def list_products(
 def get_product(product_id: int, request: Request, response: Response) -> Product:
     return get_or_compute(request, response, lambda: find_product(product_id))
 
+
 @router.post("/products", status_code=201)
 def create_product(data: ProductCreate, response: Response) -> Product:
     try:
@@ -125,6 +136,7 @@ def create_product(data: ProductCreate, response: Response) -> Product:
     cache.clear()
     response.headers["Location"] = f"{API_PREFIX}/products/{product.id}"
     return product
+
 
 @router.patch("/products/{product_id}")
 def update_product_price(product_id: int, data: ProductUpdate) -> Product:
@@ -142,6 +154,8 @@ def delete_product(product_id: int) -> None:
     cache.clear()
 
 
+# ---------- Authentication ----------
+
 @auth_router.post("/register", status_code=201)
 def register(data: UserCreate) -> User:
     email = data.email.lower()
@@ -149,6 +163,26 @@ def register(data: UserCreate) -> User:
         return repository.create_user(email, hash_password(data.password))
     except repository.EmailAlreadyRegisteredError:
         raise HTTPException(status_code=409, detail="Email is already registered")
-    
+
+
+@auth_router.post("/login")
+def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> Token:
+    user = repository.get_user_for_login(form.username)
+    stored_hash = user["password_hash"] if user else DUMMY_HASH
+    password_ok = verify_password(form.password, stored_hash)
+
+    if user is None or not password_ok:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not user["is_active"]:
+        raise HTTPException(status_code=403, detail="Account is disabled")
+
+    token = create_access_token(user["id"])
+    return Token(access_token=token, expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+
+
 app.include_router(router)
 app.include_router(auth_router)

@@ -50,3 +50,8 @@ class User(BaseModel):
     role: Literal["user", "admin"]
     is_active: bool
     created_at: datetime
+
+class Token(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int

@@ -109,3 +109,14 @@ def create_user(email: str, password_hash: str) -> User:
     except UniqueViolation as error:
         raise EmailAlreadyRegisteredError(email) from error
     return User(**row)
+
+def get_user_for_login(email: str) -> dict | None:
+    with pool.connection() as conn:
+        return conn.execute(
+            """
+            SELECT id, password_hash, is_active
+            FROM users
+            WHERE lower(email) = %s
+            """,
+            (email.lower(),),
+        ).fetchone()
