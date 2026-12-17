@@ -1,7 +1,7 @@
-from psycopg.errors import ForeignKeyViolation
+from psycopg.errors import ForeignKeyViolation, UniqueViolation
 
 from app.db import pool
-from app.models import Category, Product, ProductCreate
+from app.models import Category, Product, ProductCreate, User
 
 PRODUCT_SELECT = """
     SELECT p.id, p.name, p.description, p.price_paise, p.stock, p.image_url,
@@ -90,3 +90,22 @@ def soft_delete_product(product_id: int) -> bool:
             (product_id,),
         ).fetchone()
     return row is not None
+
+class EmailAlreadyRegisteredError(Exception):
+    pass
+
+
+def create_user(email: str, password_hash: str) -> User:
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO users (email, password_hash)
+                VALUES (%s, %s)
+                RETURNING id, email, role, is_active, created_at
+                """,
+                (email, password_hash),
+            ).fetchone()
+    except UniqueViolation as error:
+        raise EmailAlreadyRegisteredError(email) from error
+    return User(**row)

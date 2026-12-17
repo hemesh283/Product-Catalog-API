@@ -62,7 +62,7 @@ def database():
 def db(database):
     with pool.connection() as conn:
         with conn.transaction():
-            conn.execute("TRUNCATE products, categories RESTART IDENTITY CASCADE")
+            conn.execute("TRUNCATE products, categories, users RESTART IDENTITY CASCADE")
             conn.execute(SEED_SQL)
 
 

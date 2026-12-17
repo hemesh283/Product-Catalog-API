@@ -12,6 +12,9 @@ from app.db import pool, run_migrations
 from app import repository
 from app.models import Product, ProductCreate, ProductUpdate
 
+from app.models import Product, ProductCreate, ProductUpdate, User, UserCreate
+from app.security import hash_password
+
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
 RATE_LIMIT = 10
@@ -39,6 +42,7 @@ app = FastAPI(
 )
 
 router = APIRouter(prefix=API_PREFIX)
+auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
 cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS)
 rate_limiter = FixedWindowRateLimiter(
     limit=RATE_LIMIT, window_seconds=RATE_LIMIT_WINDOW_SECONDS
@@ -137,4 +141,14 @@ def delete_product(product_id: int) -> None:
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
     cache.clear()
 
+
+@auth_router.post("/register", status_code=201)
+def register(data: UserCreate) -> User:
+    email = data.email.lower()
+    try:
+        return repository.create_user(email, hash_password(data.password))
+    except repository.EmailAlreadyRegisteredError:
+        raise HTTPException(status_code=409, detail="Email is already registered")
+    
 app.include_router(router)
+app.include_router(auth_router)
