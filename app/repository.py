@@ -2,6 +2,7 @@ from psycopg.errors import ForeignKeyViolation, UniqueViolation
 
 from app.db import pool
 from app.models import Category, Product, ProductCreate, User
+from uuid import UUID
 
 PRODUCT_SELECT = """
     SELECT p.id, p.name, p.description, p.price_paise, p.stock, p.image_url,
@@ -120,3 +121,15 @@ def get_user_for_login(email: str) -> dict | None:
             """,
             (email.lower(),),
         ).fetchone()
+
+def get_user_by_id(user_id: UUID) -> User | None:
+    with pool.connection() as conn:
+        row = conn.execute(
+            """
+            SELECT id, email, role, is_active, created_at
+            FROM users
+            WHERE id = %s
+            """,
+            (user_id,),
+        ).fetchone()
+    return User(**row) if row else None

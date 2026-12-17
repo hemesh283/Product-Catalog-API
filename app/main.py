@@ -4,6 +4,7 @@ from typing import Annotated, Callable
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
+from app.auth import CurrentUser, get_current_user
 
 from app import repository
 from app.cache import TTLCache
@@ -48,7 +49,7 @@ app = FastAPI(
     openapi_url=f"{API_PREFIX}/openapi.json",
     lifespan=lifespan,
 )
-router = APIRouter(prefix=API_PREFIX)
+router = APIRouter(prefix=API_PREFIX, dependencies=[Depends(get_current_user)])
 auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
 cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS)
 rate_limiter = FixedWindowRateLimiter(
@@ -182,6 +183,10 @@ def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> Token:
 
     token = create_access_token(user["id"])
     return Token(access_token=token, expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+
+@auth_router.get("/me")
+def read_me(user: CurrentUser) -> User:
+    return user
 
 
 app.include_router(router)
