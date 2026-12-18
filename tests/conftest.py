@@ -68,12 +68,12 @@ def db(database):
             conn.execute(SEED_SQL)
 
 @pytest.fixture
-def user_token(db):
-    user = repository.create_user("user@example.com", TEST_PASSWORD_HASH)
+def admin_token(db):
+    user = repository.create_user("admin@example.com", TEST_PASSWORD_HASH, role="admin")
     return create_access_token(user.id)
 
 @pytest.fixture
-def client(db, clock, monkeypatch, user_token):
+def client(db, clock, monkeypatch, admin_token):
     monkeypatch.setattr(
         main, "cache", TTLCache(ttl_seconds=main.CACHE_TTL_SECONDS, clock=clock)
     )
@@ -87,5 +87,5 @@ def client(db, clock, monkeypatch, user_token):
         ),
     )
     test_client = TestClient(main.app)
-    test_client.headers["Authorization"] = f"Bearer {user_token}"
+    test_client.headers["Authorization"] = f"Bearer {admin_token}"
     return test_client

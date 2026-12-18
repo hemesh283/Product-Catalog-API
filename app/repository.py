@@ -96,16 +96,16 @@ class EmailAlreadyRegisteredError(Exception):
     pass
 
 
-def create_user(email: str, password_hash: str) -> User:
+def create_user(email: str, password_hash: str, role: str = "user") -> User:
     try:
         with pool.connection() as conn:
             row = conn.execute(
                 """
-                INSERT INTO users (email, password_hash)
-                VALUES (%s, %s)
+                INSERT INTO users (email, password_hash, role)
+                VALUES (%s, %s, %s::user_role)
                 RETURNING id, email, role, is_active, created_at
                 """,
-                (email, password_hash),
+                (email, password_hash, role),
             ).fetchone()
     except UniqueViolation as error:
         raise EmailAlreadyRegisteredError(email) from error
@@ -133,3 +133,15 @@ def get_user_by_id(user_id: UUID) -> User | None:
             (user_id,),
         ).fetchone()
     return User(**row) if row else None
+
+def promote_to_admin(email: str) -> bool:
+    with pool.connection() as conn:
+        row = conn.execute(
+            """
+            UPDATE users SET role = 'admin'
+            WHERE lower(email) = %s
+            RETURNING id
+            """,
+            (email.lower(),),
+        ).fetchone()
+    return row is not None

@@ -4,7 +4,7 @@ from typing import Annotated, Callable
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
-from app.auth import CurrentUser, get_current_user
+from app.auth import CurrentUser, get_current_user, require_admin
 
 from app import repository
 from app.cache import TTLCache
@@ -126,7 +126,7 @@ def get_product(product_id: int, request: Request, response: Response) -> Produc
     return get_or_compute(request, response, lambda: find_product(product_id))
 
 
-@router.post("/products", status_code=201)
+@router.post("/products", status_code=201, dependencies=[Depends(require_admin)])
 def create_product(data: ProductCreate, response: Response) -> Product:
     try:
         product = repository.create_product(data)
@@ -139,7 +139,7 @@ def create_product(data: ProductCreate, response: Response) -> Product:
     return product
 
 
-@router.patch("/products/{product_id}")
+@router.patch("/products/{product_id}", dependencies=[Depends(require_admin)])
 def update_product_price(product_id: int, data: ProductUpdate) -> Product:
     product = repository.update_price(product_id, data.price_paise)
     if product is None:
@@ -148,7 +148,7 @@ def update_product_price(product_id: int, data: ProductUpdate) -> Product:
     return product
 
 
-@router.delete("/products/{product_id}", status_code=204)
+@router.delete("/products/{product_id}", status_code=204, dependencies=[Depends(require_admin)])
 def delete_product(product_id: int) -> None:
     if not repository.soft_delete_product(product_id):
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
