@@ -190,7 +190,7 @@ def register(data: UserCreate) -> User:
     try:
         return repository.create_user(email, hash_password(data.password))
     except repository.EmailAlreadyRegisteredError:
-        raise HTTPException(status_code=409, detail="Email is already registered")
+        raise APIError(409, "email_taken", "Email is already registered") from None
 
 
 @auth_router.post("/login")
@@ -200,13 +200,14 @@ def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> Token:
     password_ok = verify_password(form.password, stored_hash)
 
     if user is None or not password_ok:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+            raise APIError(
+                401,
+                "invalid_credentials",
+                "Invalid email or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     if not user["is_active"]:
-        raise HTTPException(status_code=403, detail="Account is disabled")
+        raise APIError(403, "account_disabled", "Account is disabled")
 
     token = create_access_token(user["id"])
     return Token(access_token=token, expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60)
