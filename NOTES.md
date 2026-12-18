@@ -179,8 +179,49 @@ The task text said "Go"; the project is in FastAPI, so the database work was don
 - `docker compose --profile apache up -d apache` started only Apache and its dependencies (`api`, `db`), not `web`, so port 8080 refused connections. Naming a service limits `up` to it and its dependencies.
 - A rebuild didn't pick up the new `CMD`: the running container's command (`docker inspect ... .Config.Cmd`) lacked the flag although the saved Dockerfile had it. Debugging order: saved file, running config, `ps`, then `curl -i` without `-s`.
 
+## Phase 5: Authentication and authorization (task)
+
+Started by learning the concepts before any code: authentication vs authorization (401 vs 403), hashing vs encryption, salts, slow hashes, what a JWT contains and how it's verified, expiry, and where role checks happen. Full write-up in `docs/AUTH.md`.
+
+**Decisions**
+- JWT access tokens (required by the task), HS256 with `JWT_SECRET` from `.env`; the API refuses to start with a secret under 32 characters. PyJWT, decoding with `algorithms=["HS256"]` and required `sub`, `iat`, `exp`.
+- argon2id over bcrypt (memory-hard; bcrypt ignores everything past 72 bytes, which clashes with a 128-character maximum), via `pwdlib` with its default settings.
+- Passwords 8-128 characters, no composition rules. `EmailStr` for emails.
+- `users` table in migration 005: UUID primary key (ids are visible in tokens), `user_role` ENUM, `is_active`, unique index on `lower(email)`; emails lowercased in Python too.
+- Duplicate email at registration → 409 (accepted enumeration trade-off); login uses one 401 message for wrong password and unknown email, plus a dummy hash so timing matches.
+- Disabled account → 403, checked only after a correct password.
+- OAuth2 password form for login (works with Swagger's Authorize button); 12-hour tokens, configurable, no refresh tokens.
+- Token holds only `sub`, `iat`, `exp`. My first idea was to put the role in the token; I chose to read role and `is_active` from the database on every request instead, so demote and disable work immediately.
+- All product routes need login (router-level dependency); POST, PATCH, DELETE also need `require_admin`. `/api/auth/me` for any user. Register, login, `/health` and docs are public.
+- First admin via `python -m app.create_admin <email>`: promotes an existing user, or creates one with a hidden, repeated password prompt and the registration validation rules.
+- Frontend keeps the token in `sessionStorage`.
+- Errors: `APIError` (an `HTTPException` with a stable `code`) for every auth error; a custom 422 handler strips `input` from all validation errors; the frontend explains why a session ended, and `admin_required` doesn't log out.
+- Tests: one client with per-request bearer headers; expired and forged tokens built directly; "PATCH a missing product" to tell the admin check (403) from getting past it (404). Login timing measured by hand, not unit-tested.
+- Version 2.3.0.
+
+**Broke / fixed / learned**
+- The Docker build failed reinstalling every package: the floating `python:3.14-slim` tag now pointed at a new image, which invalidated the pip layer, and pip then timed out on a slow network (`from versions: none` meant "couldn't reach the index", not "doesn't exist"). Fixed with `PIP_DEFAULT_TIMEOUT=300` and `PIP_RETRIES=10`, and a better network.
+- Typed `\pset` and `UPDATE ...` at the bash prompt instead of inside psql. Backslash commands and SQL only work at the `catalog=#` prompt; from bash use `docker compose exec db psql ... -c "..."`.
+- The API crash-looped with `HasherNotAvailable`: I pinned versions from `pip freeze`, which lists `pwdlib` and `argon2-cffi` separately, and lost the `[argon2]` extra. Fixed with `pwdlib[argon2]==...`.
+- Migration 005 tested in psql first: a duplicate email in another case, an invalid role and a missing hash were all rejected by the database.
+- Same password, two users, two different hashes: the salt at work. Registration took ~115 ms against ~4-20 ms for a product read; that's the hash.
+- FastAPI's 422 echoed my password back under `input`.
+- Decoding a token gave "Not enough segments": I had copied only the header part. A JWT needs all three parts.
+- First login timing test showed 263 ms vs 70 ms; repeated, alternating measurements were both ~70-80 ms. The first number was a cold start.
+- A token signed with another key was rejected with 401 (PyJWT also warned that the 23-byte attacker key was too short). An expired token gave `Token has expired`; disabling the account mid-session gave 403 immediately; a cached product still needed a token.
+- After logging out in the browser, the copied token still returned 200 from curl. Logout with JWTs is client-side only.
+- The frontend showed a blank page after the change: the browser was serving the old `app.js` from its cache. Ctrl+Shift+R reloads the files but keeps `sessionStorage`, so the session survives a hard refresh.
+- One unchanged token: 200 after promoting the account, 403 after demoting it. Proof that the role comes from the database.
+- `<its id>` in a copied curl command was read by bash as an input redirect, and `...` as a host name. Placeholders must be replaced before running.
+- The persistence script reused its token after `docker compose down` and `up`: the server stores no tokens.
+- 41 tests showed ERROR, not FAILED: `conftest.py`'s `client` still asked for the removed `user_token` fixture, so setup failed before any test ran.
+- `ReferenceError: sessionMessage is not defined` left a blank page: the error was thrown inside a `catch` block, which nothing caught. Error-handling code needs the same care as the code it protects.
+- The new tests found 4 real bugs: `register` and `login` still raised plain `HTTPException`, so their errors had no `code`. My manual checks only looked at status and message.
+- `/api/health` gave 404 in a test: health lives at `/health`, outside the `/api` prefix.
+
 ## To do
 
 - Rewrite `TTLCache` and `FixedWindowRateLimiter` from scratch myself and run the tests against them.
 - Study `app.js` line by line.
-- Authentication for write endpoints.
+- Refresh tokens or a token deny-list, so logout can revoke tokens.
+- Admin endpoints to list, promote and disable users.
