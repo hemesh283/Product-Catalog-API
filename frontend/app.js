@@ -1,6 +1,19 @@
+const TOKEN_KEY = "catalog_token";
+
 const statusEl = document.getElementById("status");
 const metaEl = document.getElementById("meta");
 const viewEl = document.getElementById("view");
+const loginSection = document.getElementById("login");
+const loginForm = document.getElementById("login-form");
+const loginEmail = document.getElementById("login-email");
+const loginPassword = document.getElementById("login-password");
+const loginError = document.getElementById("login-error");
+const catalogSection = document.getElementById("catalog");
+const sessionEl = document.getElementById("session");
+const sessionUserEl = document.getElementById("session-user");
+const logoutButton = document.getElementById("logout-button");
+const demoButton = document.getElementById("demo-button");
+const demoResults = document.getElementById("demo-results");
 
 const priceFormatter = new Intl.NumberFormat("en-IN", {
   style: "currency",
@@ -18,14 +31,42 @@ class RateLimitError extends Error {
   }
 }
 
+class AuthError extends Error {}
+
+// ---------- Token storage ----------
+
+function getToken() {
+  return sessionStorage.getItem(TOKEN_KEY);
+}
+
+function setToken(token) {
+  sessionStorage.setItem(TOKEN_KEY, token);
+}
+
+function clearToken() {
+  sessionStorage.removeItem(TOKEN_KEY);
+}
+
+function authHeaders() {
+  const token = getToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+// ---------- API calls ----------
+
 function formatPrice(paise) {
   return priceFormatter.format(paise / 100);
 }
 
 async function fetchJson(url) {
   const started = performance.now();
-  const response = await fetch(url);
+  const response = await fetch(url, { headers: authHeaders() });
   const elapsedMs = Math.round(performance.now() - started);
+
+  if (response.status === 401 || response.status === 403) {
+    const body = await response.json().catch(() => ({}));
+    throw new AuthError(typeof body.detail === "string" ? body.detail : "Please log in");
+  }
 
   if (response.status === 429) {
     const body = await response.json().catch(() => ({}));
@@ -40,6 +81,94 @@ async function fetchJson(url) {
   const data = await response.json();
   return { data, cache: response.headers.get("X-Cache"), elapsedMs };
 }
+
+// ---------- Screens ----------
+
+function stopCountdown() {
+  if (countdownTimer) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+}
+
+function showLogin(message = "") {
+  stopCountdown();
+  sessionEl.hidden = true;
+  catalogSection.hidden = true;
+  loginSection.hidden = false;
+  loginError.textContent = message;
+  loginPassword.value = "";
+  loginEmail.focus();
+}
+
+function logout(message) {
+  clearToken();
+  showLogin(message);
+}
+
+function showCatalog(user) {
+  loginSection.hidden = true;
+  catalogSection.hidden = false;
+  sessionEl.hidden = false;
+  sessionUserEl.textContent = `Logged in as ${user.email} (${user.role})`;
+  router();
+}
+
+async function start() {
+  if (!getToken()) {
+    showLogin();
+    return;
+  }
+  try {
+    const { data: user } = await fetchJson("/api/auth/me");
+    showCatalog(user);
+  } catch (error) {
+    if (error instanceof AuthError) {
+      logout(error.message);
+    } else {
+      catalogSection.hidden = false;
+      statusEl.textContent = `Could not load your account: ${error.message}`;
+    }
+  }
+}
+
+// ---------- Login and logout ----------
+
+loginForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  loginError.textContent = "";
+
+  const body = new URLSearchParams({
+    username: loginEmail.value,
+    password: loginPassword.value,
+  });
+
+  try {
+    const response = await fetch("/api/auth/login", { method: "POST", body });
+
+    if (response.status === 429) {
+      const retryAfter = response.headers.get("Retry-After") || "60";
+      loginError.textContent = `Too many attempts. Try again in ${retryAfter} s.`;
+      return;
+    }
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      loginError.textContent = typeof data.detail === "string" ? data.detail : "Login failed";
+      return;
+    }
+
+    setToken(data.access_token);
+    loginPassword.value = "";
+    await start();
+  } catch (error) {
+    loginError.textContent = "Could not reach the server. Try again.";
+  }
+});
+
+logoutButton.addEventListener("click", () => logout("You have been logged out."));
+
+// ---------- Rendering ----------
 
 function renderMeta({ cache, elapsedMs }) {
   metaEl.replaceChildren();
@@ -79,8 +208,7 @@ function showRateLimit(error) {
   countdownTimer = setInterval(() => {
     remaining -= 1;
     if (remaining <= 0) {
-      clearInterval(countdownTimer);
-      countdownTimer = null;
+      stopCountdown();
       router();
       return;
     }
@@ -150,10 +278,12 @@ function renderDetail(product) {
   viewEl.replaceChildren(back, detail);
 }
 
+// ---------- Routing ----------
+
 async function router() {
-  if (countdownTimer) {
-    clearInterval(countdownTimer);
-    countdownTimer = null;
+  stopCountdown();
+  if (!getToken()) {
+    return;
   }
 
   const match = location.hash.match(/^#\/products\/(\d+)$/);
@@ -173,7 +303,9 @@ async function router() {
     }
     statusEl.textContent = "";
   } catch (error) {
-    if (error instanceof RateLimitError) {
+    if (error instanceof AuthError) {
+      logout(error.message);
+    } else if (error instanceof RateLimitError) {
       showRateLimit(error);
     } else {
       statusEl.textContent = `Could not load: ${error.message}`;
@@ -181,11 +313,7 @@ async function router() {
   }
 }
 
-window.addEventListener("hashchange", router);
-router();
-
-const demoButton = document.getElementById("demo-button");
-const demoResults = document.getElementById("demo-results");
+// ---------- Rate-limit demo ----------
 
 async function runRateLimitDemo() {
   demoButton.disabled = true;
@@ -194,7 +322,7 @@ async function runRateLimitDemo() {
   for (let i = 1; i <= 11; i++) {
     const item = document.createElement("li");
     try {
-      const response = await fetch("/api/products");
+      const response = await fetch("/api/products", { headers: authHeaders() });
       if (response.ok) {
         item.className = "ok";
         item.textContent = `${i}: ${response.status}`;
@@ -216,3 +344,5 @@ async function runRateLimitDemo() {
 }
 
 demoButton.addEventListener("click", runRateLimitDemo);
+window.addEventListener("hashchange", router);
+start();

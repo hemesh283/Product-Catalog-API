@@ -9,15 +9,35 @@
 <body>
   <header>
     <h1><a href="#/">Product Catalog</a></h1>
+    <div id="session" class="session" hidden>
+      <span id="session-user"></span>
+      <button id="logout-button" type="button">Log out</button>
+    </div>
   </header>
   <main>
-    <section class="demo">
-      <button id="demo-button" type="button">Fire 11 requests</button>
-      <ol id="demo-results" class="demo-results"></ol>
+    <section id="login" class="login" hidden>
+      <h2>Log in</h2>
+      <form id="login-form">
+        <label>Email
+          <input id="login-email" type="email" autocomplete="username" required>
+        </label>
+        <label>Password
+          <input id="login-password" type="password" autocomplete="current-password" minlength="8" required>
+        </label>
+        <button type="submit">Log in</button>
+        <p id="login-error" class="login-error" role="alert"></p>
+      </form>
     </section>
-    <p id="status"></p>
-    <p id="meta" class="meta"></p>
-    <div id="view"></div>
+
+    <section id="catalog" hidden>
+      <section class="demo">
+        <button id="demo-button" type="button">Fire 11 requests</button>
+        <ol id="demo-results" class="demo-results"></ol>
+      </section>
+      <p id="status"></p>
+      <p id="meta" class="meta"></p>
+      <div id="view"></div>
+    </section>
   </main>
   <script src="/app.js"></script>
 </body>
