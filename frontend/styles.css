@@ -32,3 +32,14 @@ a { color: inherit; text-decoration: none; }
 .demo-results li { padding: 4px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
 .demo-results li.ok { background: #d1f5dc; color: #116329; }
 .demo-results li.blocked { background: #fde2c8; color: #8a4b00; }
+[hidden] { display: none !important; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.session { display: flex; align-items: center; gap: 12px; font-size: 0.9rem; }
+.session button { padding: 6px 14px; border: 0; border-radius: 8px; background: #fff; color: #1d1d1f; font-weight: 600; cursor: pointer; }
+.login { max-width: 360px; margin: 40px auto; background: #fff; padding: 24px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1); }
+.login h2 { margin-top: 0; }
+.login form { display: flex; flex-direction: column; gap: 12px; }
+.login label { display: flex; flex-direction: column; gap: 4px; font-size: 0.9rem; font-weight: 600; }
+.login input { padding: 8px 10px; border: 1px solid #ccc; border-radius: 8px; font: inherit; }
+.login button { padding: 10px; border: 0; border-radius: 8px; background: #1d1d1f; color: #fff; font-weight: 600; cursor: pointer; }
+.login-error { color: #b42318; min-height: 1.2em; margin: 0; }

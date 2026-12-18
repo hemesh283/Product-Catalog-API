@@ -81,6 +81,7 @@ Schema changes are numbered SQL files in `app/migrations/`, applied by a small r
 | `002_seed_products.sql` | 5 categories, 7 products (category ids looked up by name, never hard-coded) |
 | `003_add_soft_delete.sql` | `deleted_at` column, added to a table that already had data |
 | `004_add_category_index.sql` | Index on `products.category_id` |
+| `005_create_users.sql` | `user_role` enum, `users` table, unique index on `lower(email)`, for authentication. Explained in [`AUTH.md`](AUTH.md#7-database-schema-changes) |
 
 The runner records each applied file in a `schema_migrations` table, inside the same transaction as the change, so each migration runs **exactly once** on every database. Applied migrations are never edited; a change is a new file.
 
@@ -191,8 +192,8 @@ docker compose exec -T db psql -U catalog -d catalog < scripts/indexing_lab.sql
 
 ## 6. Testing and persistence
 
-- **API tests run against a real PostgreSQL database**, `catalog_test`, on the same server but separate from `catalog`. `docker compose run --rm test` runs all 55 tests inside the `test` image.
-- **Before each test**, the tables are emptied with `TRUNCATE products, categories RESTART IDENTITY CASCADE` and re-seeded from `002_seed_products.sql`, so every test starts with products 1-7 and the next new id is always 8. A guard refuses to run unless the database name ends in `_test`.
+- **API tests run against a real PostgreSQL database**, `catalog_test`, on the same server but separate from `catalog`. `docker compose run --rm test` runs all 84 tests inside the `test` image.
+- **Before each test**, the tables are emptied with `TRUNCATE products, categories, users RESTART IDENTITY CASCADE` and re-seeded from `002_seed_products.sql`, so every test starts with products 1-7 and the next new id is always 8. A guard refuses to run unless the database name ends in `_test`.
 - **Truncate-and-re-seed was chosen over transaction rollback**, because the app borrows its own pooled connections, `now()` doesn't advance inside a single transaction (so `updated_at > created_at` couldn't be tested), and rollback doesn't return used ids.
 - **Mutation testing** confirmed the new tests catch removed cache invalidation, a missing `updated_at = now()`, and a missing soft-delete filter.
-- **`scripts/check_persistence.sh`** creates a product through the API, runs `docker compose down`, starts the stack again, and checks the product is still there. It passed: the row, and the id counter, both survived in the named volume.
+- **`scripts/check_persistence.sh`** logs in as an admin, creates a product through the API, runs `docker compose down`, starts the stack again, and checks the product is still there. It passed: the row, and the id counter, both survived in the named volume.

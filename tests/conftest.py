@@ -10,9 +10,11 @@ from app import main
 from app.cache import TTLCache
 from app.db import MIGRATIONS_DIR, pool, run_migrations
 from app.rate_limiter import FixedWindowRateLimiter
+from app import main, repository
+from app.security import create_access_token, hash_password
 
 SEED_SQL = (MIGRATIONS_DIR / "002_seed_products.sql").read_text(encoding="utf-8")
-
+TEST_PASSWORD_HASH = hash_password("test-password-123")
 
 class FakeClock:
     """A controllable clock for tests: time only moves when the test says so."""
@@ -62,12 +64,16 @@ def database():
 def db(database):
     with pool.connection() as conn:
         with conn.transaction():
-            conn.execute("TRUNCATE products, categories RESTART IDENTITY CASCADE")
+            conn.execute("TRUNCATE products, categories, users RESTART IDENTITY CASCADE")
             conn.execute(SEED_SQL)
 
+@pytest.fixture
+def admin_token(db):
+    user = repository.create_user("admin@example.com", TEST_PASSWORD_HASH, role="admin")
+    return create_access_token(user.id)
 
 @pytest.fixture
-def client(db, clock, monkeypatch):
+def client(db, clock, monkeypatch, admin_token):
     monkeypatch.setattr(
         main, "cache", TTLCache(ttl_seconds=main.CACHE_TTL_SECONDS, clock=clock)
     )
@@ -80,4 +86,6 @@ def client(db, clock, monkeypatch):
             clock=clock,
         ),
     )
-    return TestClient(main.app)
+    test_client = TestClient(main.app)
+    test_client.headers["Authorization"] = f"Bearer {admin_token}"
+    return test_client

@@ -1,5 +1,10 @@
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 class Category(BaseModel):
@@ -31,3 +36,22 @@ class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     price_paise: int = Field(ge=0)
+
+class UserCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+
+
+class User(BaseModel):
+    id: UUID
+    email: str
+    role: Literal["user", "admin"]
+    is_active: bool
+    created_at: datetime
+
+class Token(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int

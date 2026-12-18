@@ -1,7 +1,8 @@
-from psycopg.errors import ForeignKeyViolation
+from psycopg.errors import ForeignKeyViolation, UniqueViolation
 
 from app.db import pool
-from app.models import Category, Product, ProductCreate
+from app.models import Category, Product, ProductCreate, User
+from uuid import UUID
 
 PRODUCT_SELECT = """
     SELECT p.id, p.name, p.description, p.price_paise, p.stock, p.image_url,
@@ -88,5 +89,59 @@ def soft_delete_product(product_id: int) -> bool:
             RETURNING id
             """,
             (product_id,),
+        ).fetchone()
+    return row is not None
+
+class EmailAlreadyRegisteredError(Exception):
+    pass
+
+
+def create_user(email: str, password_hash: str, role: str = "user") -> User:
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO users (email, password_hash, role)
+                VALUES (%s, %s, %s::user_role)
+                RETURNING id, email, role, is_active, created_at
+                """,
+                (email, password_hash, role),
+            ).fetchone()
+    except UniqueViolation as error:
+        raise EmailAlreadyRegisteredError(email) from error
+    return User(**row)
+
+def get_user_for_login(email: str) -> dict | None:
+    with pool.connection() as conn:
+        return conn.execute(
+            """
+            SELECT id, password_hash, is_active
+            FROM users
+            WHERE lower(email) = %s
+            """,
+            (email.lower(),),
+        ).fetchone()
+
+def get_user_by_id(user_id: UUID) -> User | None:
+    with pool.connection() as conn:
+        row = conn.execute(
+            """
+            SELECT id, email, role, is_active, created_at
+            FROM users
+            WHERE id = %s
+            """,
+            (user_id,),
+        ).fetchone()
+    return User(**row) if row else None
+
+def promote_to_admin(email: str) -> bool:
+    with pool.connection() as conn:
+        row = conn.execute(
+            """
+            UPDATE users SET role = 'admin'
+            WHERE lower(email) = %s
+            RETURNING id
+            """,
+            (email.lower(),),
         ).fetchone()
     return row is not None

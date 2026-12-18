@@ -1,0 +1,138 @@
+# API testing examples for authentication and authorization.
+# Open in VS Code with the "REST Client" extension (humao.rest-client),
+# then click "Send Request" above any request.
+#
+# Run the requests from top to bottom: later ones use the tokens from the
+# two login requests. Create the admin first, in a terminal:
+#   docker compose exec api python -m app.create_admin admin@example.com
+# and put the password you chose in @adminPassword below.
+# Don't commit real passwords to this file.
+
+@baseUrl = http://localhost:8080/api
+@userEmail = demo-user@example.com
+@userPassword = correct-horse-battery
+@adminEmail = admin@example.com
+@adminPassword = change-me
+
+@userToken = {{userLogin.response.body.$.access_token}}
+@adminToken = {{adminLogin.response.body.$.access_token}}
+
+###############################################################################
+# Registration
+###############################################################################
+
+### Register a regular user: 201 (a second run gives 409 email_taken)
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+
+{"email": "{{userEmail}}", "password": "{{userPassword}}"}
+
+### Password too short: 422 validation_error, and the password isn't echoed back
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+
+{"email": "short@example.com", "password": "tiny1"}
+
+### Trying to register as an admin: 422 (unknown field "role")
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+
+{"email": "sneaky@example.com", "password": "{{userPassword}}", "role": "admin"}
+
+###############################################################################
+# Login (form fields, not JSON; "username" holds the email)
+###############################################################################
+
+### Log in as the regular user: 200 with access_token
+# @name userLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/x-www-form-urlencoded
+
+username={{userEmail}}&password={{userPassword}}
+
+### Log in as the admin: 200 with access_token
+# @name adminLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/x-www-form-urlencoded
+
+username={{adminEmail}}&password={{adminPassword}}
+
+### Wrong password: 401 invalid_credentials
+POST {{baseUrl}}/auth/login
+Content-Type: application/x-www-form-urlencoded
+
+username={{userEmail}}&password=not-the-password
+
+### Unknown email: exactly the same 401 as a wrong password
+POST {{baseUrl}}/auth/login
+Content-Type: application/x-www-form-urlencoded
+
+username=nobody@example.com&password={{userPassword}}
+
+###############################################################################
+# Who am I?
+###############################################################################
+
+### Current user: 200 with email, role, is_active
+GET {{baseUrl}}/auth/me
+Authorization: Bearer {{userToken}}
+
+###############################################################################
+# Authentication failures (401)
+###############################################################################
+
+### No token: 401 not_authenticated
+GET {{baseUrl}}/products
+
+### Garbage token: 401 invalid_token
+GET {{baseUrl}}/products
+Authorization: Bearer not.a.token
+
+###############################################################################
+# Reading: any logged-in user
+###############################################################################
+
+### List products as a regular user: 200
+GET {{baseUrl}}/products
+Authorization: Bearer {{userToken}}
+
+### One product as a regular user: 200
+GET {{baseUrl}}/products/1
+Authorization: Bearer {{userToken}}
+
+###############################################################################
+# Writing: admins only
+###############################################################################
+
+### Create as a regular user: 403 admin_required
+POST {{baseUrl}}/products
+Authorization: Bearer {{userToken}}
+Content-Type: application/json
+
+{"name": "Not allowed", "category_id": 1, "description": "x", "price_paise": 100, "image_url": "/images/earbuds.webp"}
+
+### Delete as a regular user, product that doesn't exist: 403, not 404
+DELETE {{baseUrl}}/products/999999
+Authorization: Bearer {{userToken}}
+
+### Delete with no token: 401, not 403
+DELETE {{baseUrl}}/products/1
+
+### Create as the admin: 201 with a Location header
+# @name created
+POST {{baseUrl}}/products
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{"name": "HTTP file test", "category_id": 1, "description": "Created from docs/auth.http", "price_paise": 100, "stock": 1, "image_url": "/images/earbuds.webp"}
+
+### Update its price as the admin: 200
+PATCH {{baseUrl}}/products/{{created.response.body.$.id}}
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{"price_paise": 150}
+
+### Delete it as the admin: 204
+DELETE {{baseUrl}}/products/{{created.response.body.$.id}}
+Authorization: Bearer {{adminToken}}

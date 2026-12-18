@@ -1,16 +1,31 @@
-from typing import Callable
+from contextlib import asynccontextmanager
+from typing import Annotated, Callable
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.security import OAuth2PasswordRequestForm
+from app.auth import CurrentUser, get_current_user, require_admin
+
+from fastapi import Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.cache import TTLCache
-from app.models import Product
-from app.rate_limiter import FixedWindowRateLimiter
-from contextlib import asynccontextmanager
+from app.errors import APIError
 
-from app.db import pool, run_migrations
 from app import repository
-from app.models import Product, ProductCreate, ProductUpdate
+from app.cache import TTLCache
+from app.db import pool, run_migrations
+from app.models import Product, ProductCreate, ProductUpdate, Token, User, UserCreate
+from app.rate_limiter import FixedWindowRateLimiter
+from app.security import (
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    DUMMY_HASH,
+    JWT_SECRET,
+    create_access_token,
+    hash_password,
+    verify_password,
+)
 
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
@@ -23,12 +38,16 @@ RATE_LIMIT_EXEMPT_PATHS = {
     f"{API_PREFIX}/redoc",
 }
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if len(JWT_SECRET) < 32:
+        raise RuntimeError("JWT_SECRET must be set to a random value of at least 32 characters")
     pool.open(wait=True)
     run_migrations()
     yield
     pool.close()
+
 
 app = FastAPI(
     title="Mini Product Catalog API",
@@ -37,8 +56,28 @@ app = FastAPI(
     openapi_url=f"{API_PREFIX}/openapi.json",
     lifespan=lifespan,
 )
+@app.exception_handler(APIError)
+async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code},
+        headers=exc.headers,
+    )
 
-router = APIRouter(prefix=API_PREFIX)
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    errors = [
+        {key: value for key, value in error.items() if key != "input"}
+        for error in exc.errors()
+    ]
+    return JSONResponse(
+        status_code=422,
+        content=jsonable_encoder({"detail": errors, "code": "validation_error"}),
+    )
+
+router = APIRouter(prefix=API_PREFIX, dependencies=[Depends(get_current_user)])
+auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
 cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS)
 rate_limiter = FixedWindowRateLimiter(
     limit=RATE_LIMIT, window_seconds=RATE_LIMIT_WINDOW_SECONDS
@@ -90,12 +129,15 @@ def find_product(product_id: int) -> Product:
     product = repository.get_product(product_id)
     if product is None:
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
-    return product  
+    return product
+
 
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
+
+# ---------- Products ----------
 
 @router.get("/products")
 def list_products(
@@ -110,7 +152,8 @@ def list_products(
 def get_product(product_id: int, request: Request, response: Response) -> Product:
     return get_or_compute(request, response, lambda: find_product(product_id))
 
-@router.post("/products", status_code=201)
+
+@router.post("/products", status_code=201, dependencies=[Depends(require_admin)])
 def create_product(data: ProductCreate, response: Response) -> Product:
     try:
         product = repository.create_product(data)
@@ -122,7 +165,8 @@ def create_product(data: ProductCreate, response: Response) -> Product:
     response.headers["Location"] = f"{API_PREFIX}/products/{product.id}"
     return product
 
-@router.patch("/products/{product_id}")
+
+@router.patch("/products/{product_id}", dependencies=[Depends(require_admin)])
 def update_product_price(product_id: int, data: ProductUpdate) -> Product:
     product = repository.update_price(product_id, data.price_paise)
     if product is None:
@@ -131,10 +175,47 @@ def update_product_price(product_id: int, data: ProductUpdate) -> Product:
     return product
 
 
-@router.delete("/products/{product_id}", status_code=204)
+@router.delete("/products/{product_id}", status_code=204, dependencies=[Depends(require_admin)])
 def delete_product(product_id: int) -> None:
     if not repository.soft_delete_product(product_id):
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
     cache.clear()
 
+
+# ---------- Authentication ----------
+
+@auth_router.post("/register", status_code=201)
+def register(data: UserCreate) -> User:
+    email = data.email.lower()
+    try:
+        return repository.create_user(email, hash_password(data.password))
+    except repository.EmailAlreadyRegisteredError:
+        raise APIError(409, "email_taken", "Email is already registered") from None
+
+
+@auth_router.post("/login")
+def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> Token:
+    user = repository.get_user_for_login(form.username)
+    stored_hash = user["password_hash"] if user else DUMMY_HASH
+    password_ok = verify_password(form.password, stored_hash)
+
+    if user is None or not password_ok:
+            raise APIError(
+                401,
+                "invalid_credentials",
+                "Invalid email or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    if not user["is_active"]:
+        raise APIError(403, "account_disabled", "Account is disabled")
+
+    token = create_access_token(user["id"])
+    return Token(access_token=token, expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+
+@auth_router.get("/me")
+def read_me(user: CurrentUser) -> User:
+    return user
+
+
 app.include_router(router)
+app.include_router(auth_router)
