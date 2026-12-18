@@ -31,9 +31,30 @@ class RateLimitError extends Error {
   }
 }
 
-class AuthError extends Error {}
+const SESSION_MESSAGES = {
+  token_expired: "Your session has expired. Please log in again.",
+  account_disabled: "Your account has been disabled.",
+};
+
+class AuthError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+
+async function throwIfSessionEnded(response) {
+  if (response.status !== 401 && response.status !== 403) return;
+  const body = await response.clone().json().catch(() => ({}));
+  if (response.status === 401 || body.code === "account_disabled") {
+    throw new AuthError(body.code);
+  }
+}
 
 // ---------- Token storage ----------
+function sessionMessage(error) {
+  return SESSION_MESSAGES[error.code] ?? "Please log in again.";
+}
 
 function getToken() {
   return sessionStorage.getItem(TOKEN_KEY);
@@ -63,9 +84,9 @@ async function fetchJson(url) {
   const response = await fetch(url, { headers: authHeaders() });
   const elapsedMs = Math.round(performance.now() - started);
 
-  if (response.status === 401 || response.status === 403) {
-    const body = await response.json().catch(() => ({}));
-    throw new AuthError(typeof body.detail === "string" ? body.detail : "Please log in");
+  await throwIfSessionEnded(response);
+    function sessionMessage(error) {
+    return SESSION_MESSAGES[error.code] ?? "Please log in again.";
   }
 
   if (response.status === 429) {
@@ -124,7 +145,7 @@ async function start() {
     showCatalog(user);
   } catch (error) {
     if (error instanceof AuthError) {
-      logout(error.message);
+      logout(sessionMessage(error));
     } else {
       catalogSection.hidden = false;
       statusEl.textContent = `Could not load your account: ${error.message}`;
@@ -304,7 +325,7 @@ async function router() {
     statusEl.textContent = "";
   } catch (error) {
     if (error instanceof AuthError) {
-      logout(error.message);
+      logout(sessionMessage(error));
     } else if (error instanceof RateLimitError) {
       showRateLimit(error);
     } else {

@@ -6,6 +6,13 @@ from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from app.auth import CurrentUser, get_current_user, require_admin
 
+from fastapi import Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from app.errors import APIError
+
 from app import repository
 from app.cache import TTLCache
 from app.db import pool, run_migrations
@@ -49,6 +56,26 @@ app = FastAPI(
     openapi_url=f"{API_PREFIX}/openapi.json",
     lifespan=lifespan,
 )
+@app.exception_handler(APIError)
+async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code},
+        headers=exc.headers,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    errors = [
+        {key: value for key, value in error.items() if key != "input"}
+        for error in exc.errors()
+    ]
+    return JSONResponse(
+        status_code=422,
+        content=jsonable_encoder({"detail": errors, "code": "validation_error"}),
+    )
+
 router = APIRouter(prefix=API_PREFIX, dependencies=[Depends(get_current_user)])
 auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
 cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS)
