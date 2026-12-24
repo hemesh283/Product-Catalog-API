@@ -92,11 +92,23 @@ Task from my mentor, with the instruction to understand how authentication works
 - **Tests:** Claude wrote `tests/test_auth.py` from the list we agreed. Its first run found 4 real bugs in my code (`register` and `login` errors without a `code`), which my manual checks had missed.
 - **Docs:** Claude drafted `docs/AUTH.md`, `docs/auth.http` and these doc updates from the session; I reviewed them against what we built and measured.
 
+## Phase 6: Order management
+
+Same rules as phase 5: concepts first, options with trade-offs, my decision, then code. Claude wrote the code and ran it against my branch in its own workspace before giving it to me. I applied it, ran it on my machine and tested it.
+
+- **Concepts by experiment:** I reproduced overselling, a `CHECK` failure, a serialization error and a deadlock myself in two psql sessions.
+- **Decisions:** I chose the schema, limits, error codes, the conditional `UPDATE`, lock ordering, 404 for other people's orders, separate admin routes, the status rules, stock return on cancellation and the test coverage from the options Claude compared.
+- **Naive version first:** we built the racy version on purpose, and I watched a test sell one unit up to five times before fixing it.
+- **My misunderstandings that Claude corrected:** what autocommit does without a transaction, and why lock ordering prevents deadlocks.
+- **Claude's mistakes along the way:** instructions with the word "then" pasted into psql as SQL, and a rollback test that assumed the seed stock.
+- **Tests:** Claude wrote 71 order tests and checked them by breaking the code in several ways. I ran the full suite: 155 passed.
+- **Docs:** Claude drafted `docs/ORDERS.md`, `docs/orders.http` and these updates from the session.
+
 ## What the AI wrote vs what I wrote
 
 | Written by me | Written by Claude at my request, then reviewed and tested by me |
 | --- | --- |
-| `requirements.txt` and `.gitignore`, `.env` including `JWT_SECRET`, the migration 005 rule-breaking inserts in `psql`, the duplicate-id guard in the old `data.py`, `image_url` updates, image renaming and conversion, the first `CREATE TABLE` statements typed in `psql`, `.env` | `models.py`, `db.py`, `repository.py`, `main.py`, `cache.py`, `rate_limiter.py`, `security.py`, `auth.py`, `errors.py`, `create_admin.py`, migration files, `pytest.ini`, all test files, `Dockerfile`, `nginx/`, `apache/`, Compose files, `frontend/` code, `scripts/`, `docs/DATABASE.md`, `docs/AUTH.md`, `docs/auth.http` |
+| `requirements.txt` and `.gitignore`, `.env` including `JWT_SECRET`, the migration 005 rule-breaking inserts in `psql`, the duplicate-id guard in the old `data.py`, `image_url` updates, image renaming and conversion, the first `CREATE TABLE` statements typed in `psql`, `.env` | `models.py`, `db.py`, `repository.py`, `main.py`, `cache.py`, `rate_limiter.py`, `security.py`, `auth.py`, `errors.py`, `create_admin.py`, migration files, `pytest.ini`, all test files, `Dockerfile`, `nginx/`, `apache/`, Compose files, `frontend/` code, `scripts/`, `docs/DATABASE.md`, `docs/AUTH.md`, `docs/auth.http`, `order_rules.py`, `docs/ORDERS.md`, `docs/orders.http` |
 
 Product images were generated with ChatGPT.
 
@@ -107,7 +119,8 @@ My original plan was to write `TTLCache` and `FixedWindowRateLimiter` myself. Si
 - Ran every endpoint manually through Swagger, curl and the browser, both directly and through nginx.
 - Tested `TTLCache` and the limiter by hand with a fake clock before wiring them in.
 - Broke code and data on purpose (negative price, duplicate id, boundary mutations, standalone `nginx -t`, database constraint violations, removing cache invalidation and soft-delete filters) to confirm guards and tests catch problems.
-- Ran the full suite inside a Linux container against a real PostgreSQL test database: 84 passed.
+- Ran the full suite inside a Linux container against a real PostgreSQL test database: 155 passed.
+- Placed, inspected and cancelled orders by hand as a customer, a second customer and an admin, checking the stock in `psql` after each step.
 - Tested authentication by hand: forged, expired and garbage tokens, wrong credentials, disabled accounts, promotion and demotion with one token, and a token reused after logout and after a full restart.
 - Checked the database directly in `psql`: tables, constraints, migrations, soft-deleted rows, the id sequence and query plans.
 - Ran the persistence script: data survives a full stack restart.

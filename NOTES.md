@@ -219,6 +219,34 @@ Started by learning the concepts before any code: authentication vs authorizatio
 - The new tests found 4 real bugs: `register` and `login` still raised plain `HTTPException`, so their errors had no `code`. My manual checks only looked at status and message.
 - `/api/health` gave 404 in a test: health lives at `/health`, outside the `/api` prefix.
 
+## Phase 6: Order management (task)
+
+Focus: transactions, race conditions and data consistency. Full write-up in `docs/ORDERS.md`.
+
+**Decisions**
+- Statuses in a lookup table with the word as its key; order ids are UUIDs; one line per product per order; everything `RESTRICT`.
+- Unit price and product name copied into `order_items`. The total is calculated when read.
+- Stock deducted when the order is placed. Duplicate products merged. 1-100 per product, 1-50 products.
+- Short stock → 409 with the amounts. Unknown or deleted product → 422.
+- Overselling prevented with a conditional `UPDATE ... WHERE stock >= quantity`, chosen over `FOR UPDATE` and optimistic locking. Isolation stays at read committed.
+- Deadlocks prevented by locking products in `product_id` order.
+- Product cache cleared after commit only. Orders never cached.
+- Someone else's order → the same 404 as a missing one, checked in SQL. Separate `/api/admin/orders` routes.
+- Strict status changes in a Python dictionary. Cancel only before shipping, admins only, stock returned in the same transaction, `FOR UPDATE` on the order row.
+- Rate limit raised for the 20-buyer test only. Version 2.4.0.
+
+**Broke / fixed / learned**
+- Oversold the last unit by hand in two psql sessions: both buyers read 1 and wrote 0, with no error. `CHECK (stock >= 0)` can't see that, because 0 is valid.
+- At repeatable read, the second buyer got `could not serialize access`. The retry must repeat the read and the check, not only the `UPDATE`.
+- psql's prompt shows the state: `=` ready, `-` unfinished statement, `*` open transaction, `!` aborted. `COMMIT` on an aborted transaction answers `ROLLBACK`.
+- The first API version was naive on purpose. Five buyers and one unit: oversold in 4 of 5 rounds, up to five orders for one unit.
+- Caused a deadlock with two psql sessions updating products 1 and 2 in opposite order. PostgreSQL cancelled one of them.
+- I thought sorting by `product_id` locked rows or detected deadlocks. It does neither: it makes everyone ask for locks in the same order, so no circle of waiting can form.
+- I thought that without `conn.transaction()` nothing would be deducted. The opposite is true: the pool is in autocommit mode, so the deduction would be saved with no order.
+- My first rollback test passed an order for 99 monitors, because an earlier experiment had left the stock high. Set the starting state before a test.
+- `curl -s` hides errors too. An unset `$A` looked like an empty response; `-sS` shows the problem.
+- Pushed the schema commit straight to `main`. Check `git branch --show-current` before committing.
+
 ## To do
 
 - Rewrite `TTLCache` and `FixedWindowRateLimiter` from scratch myself and run the tests against them.

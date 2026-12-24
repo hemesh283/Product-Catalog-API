@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from typing import Annotated, Callable
-
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from uuid import UUID
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, Query
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from app.auth import CurrentUser, get_current_user, require_admin
@@ -12,11 +12,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.errors import APIError
+from app.order_rules import ALLOWED_TRANSITIONS
 
 from app import repository
 from app.cache import TTLCache
 from app.db import pool, run_migrations
-from app.models import Product, ProductCreate, ProductUpdate, Token, User, UserCreate
+from app.models import Product, ProductCreate, ProductUpdate, Token, User, UserCreate, Order, OrderCreate, OrderSummary, AdminOrderSummary, OrderStatus, OrderStatusUpdate
 from app.rate_limiter import FixedWindowRateLimiter
 from app.security import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
@@ -60,7 +61,7 @@ app = FastAPI(
 async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail, "code": exc.code},
+        content={"detail": exc.detail, "code": exc.code, **exc.extra},
         headers=exc.headers,
     )
 
@@ -78,6 +79,9 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 router = APIRouter(prefix=API_PREFIX, dependencies=[Depends(get_current_user)])
 auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
+admin_router = APIRouter(
+    prefix=f"{API_PREFIX}/admin", tags=["admin"], dependencies=[Depends(require_admin)]
+)
 cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS)
 rate_limiter = FixedWindowRateLimiter(
     limit=RATE_LIMIT, window_seconds=RATE_LIMIT_WINDOW_SECONDS
@@ -181,6 +185,87 @@ def delete_product(product_id: int) -> None:
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
     cache.clear()
 
+# ---------- Orders ----------
+
+@router.post("/orders", status_code=201)
+def create_order(data: OrderCreate, user: CurrentUser, response: Response) -> Order:
+    try:
+        order_id = repository.place_order(user.id, data.items)
+    except repository.ProductNotFoundError as error:
+        raise APIError(
+            422, "product_not_found", f"Product {error.product_id} does not exist"
+        ) from None
+    except repository.InsufficientStockError as error:
+        raise APIError(
+            409,
+            "insufficient_stock",
+            f"Not enough stock for product {error.product_id}",
+            extra={
+                "product_id": error.product_id,
+                "requested": error.requested,
+                "available": error.available,
+            },
+        ) from None
+
+    cache.clear()
+    response.headers["Location"] = f"{API_PREFIX}/orders/{order_id}"
+    return repository.get_order_for_user(order_id, user.id)
+
+@router.get("/orders")
+def list_my_orders(
+    user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[OrderSummary]:
+    return repository.list_orders_for_user(user.id, limit, offset)
+
+
+@router.get("/orders/{order_id}")
+def get_my_order(order_id: UUID, user: CurrentUser) -> Order:
+    order = repository.get_order_for_user(order_id, user.id)
+    if order is None:
+        raise APIError(404, "order_not_found", "Order not found")
+    return order
+
+# ---------- Admin orders ----------
+
+@admin_router.get("/orders")
+def list_all_orders(
+    status: OrderStatus | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[AdminOrderSummary]:
+    return repository.list_all_orders(status, limit, offset)
+
+
+@admin_router.get("/orders/{order_id}")
+def get_any_order(order_id: UUID) -> Order:
+    order = repository.get_order(order_id)
+    if order is None:
+        raise APIError(404, "order_not_found", "Order not found")
+    return order
+
+
+@admin_router.patch("/orders/{order_id}")
+def update_order_status(order_id: UUID, data: OrderStatusUpdate) -> Order:
+    try:
+        order = repository.change_order_status(order_id, data.status)
+    except repository.OrderNotFoundError:
+        raise APIError(404, "order_not_found", "Order not found") from None
+    except repository.InvalidStatusTransitionError as error:
+        raise APIError(
+            409,
+            "invalid_status_transition",
+            f"Cannot change an order from {error.current} to {error.requested}",
+            extra={
+                "current_status": error.current,
+                "allowed": ALLOWED_TRANSITIONS[error.current],
+            },
+        ) from None
+
+    if data.status == "cancelled":
+        cache.clear()
+    return order
 
 # ---------- Authentication ----------
 
@@ -219,3 +304,4 @@ def read_me(user: CurrentUser) -> User:
 
 app.include_router(router)
 app.include_router(auth_router)
+app.include_router(admin_router)
