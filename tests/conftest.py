@@ -64,7 +64,7 @@ def database():
 def db(database):
     with pool.connection() as conn:
         with conn.transaction():
-            conn.execute("TRUNCATE products, categories, users RESTART IDENTITY CASCADE")
+            conn.execute("TRUNCATE order_items, orders, products, categories, users RESTART IDENTITY CASCADE")
             conn.execute(SEED_SQL)
 
 @pytest.fixture
