@@ -1,7 +1,7 @@
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
 
 from app.db import pool
-from app.models import Category, Product, ProductCreate, User
+from app.models import Category, Product, ProductCreate, User, OrderItem, Order, OrderItemCreate
 from uuid import UUID
 
 PRODUCT_SELECT = """
@@ -145,3 +145,86 @@ def promote_to_admin(email: str) -> bool:
             (email.lower(),),
         ).fetchone()
     return row is not None
+
+class ProductNotFoundError(Exception):
+    def __init__(self, product_id: int) -> None:
+        super().__init__(product_id)
+        self.product_id = product_id
+
+
+class InsufficientStockError(Exception):
+    def __init__(self, product_id: int, requested: int, available: int) -> None:
+        super().__init__(product_id)
+        self.product_id = product_id
+        self.requested = requested
+        self.available = available
+
+
+def place_order(user_id: UUID, items: list[OrderItemCreate]) -> UUID:
+    with pool.connection() as conn:
+        with conn.transaction():
+            lines = []
+            for item in items:
+                product = conn.execute(
+                    """
+                    SELECT id, name, price_paise, stock
+                    FROM products
+                    WHERE id = %s AND deleted_at IS NULL
+                    """,
+                    (item.product_id,),
+                ).fetchone()
+                if product is None:
+                    raise ProductNotFoundError(item.product_id)
+                if product["stock"] < item.quantity:
+                    raise InsufficientStockError(item.product_id, item.quantity, product["stock"])
+
+                # Step 3, deliberately naive: the new value is calculated in Python
+                # from the stock read above. Step 4 replaces this.
+                conn.execute(
+                    "UPDATE products SET stock = %s, updated_at = now() WHERE id = %s",
+                    (product["stock"] - item.quantity, item.product_id),
+                )
+                lines.append((product, item.quantity))
+
+            order = conn.execute(
+                "INSERT INTO orders (user_id) VALUES (%s) RETURNING id",
+                (user_id,),
+            ).fetchone()
+            for product, quantity in lines:
+                conn.execute(
+                    """
+                    INSERT INTO order_items
+                        (order_id, product_id, product_name, unit_price_paise, quantity)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (order["id"], product["id"], product["name"], product["price_paise"], quantity),
+                )
+    return order["id"]
+
+
+def _to_order(order: dict, items: list[dict]) -> Order:
+    lines = [
+        OrderItem(**item, line_total_paise=item["quantity"] * item["unit_price_paise"])
+        for item in items
+    ]
+    return Order(**order, items=lines, total_paise=sum(line.line_total_paise for line in lines))
+
+
+def get_order(order_id: UUID) -> Order | None:
+    with pool.connection() as conn:
+        order = conn.execute(
+            "SELECT id, user_id, status, created_at, updated_at FROM orders WHERE id = %s",
+            (order_id,),
+        ).fetchone()
+        if order is None:
+            return None
+        items = conn.execute(
+            """
+            SELECT product_id, product_name, unit_price_paise, quantity
+            FROM order_items
+            WHERE order_id = %s
+            ORDER BY product_id
+            """,
+            (order_id,),
+        ).fetchall()
+    return _to_order(order, items)

@@ -16,7 +16,7 @@ from app.errors import APIError
 from app import repository
 from app.cache import TTLCache
 from app.db import pool, run_migrations
-from app.models import Product, ProductCreate, ProductUpdate, Token, User, UserCreate
+from app.models import Product, ProductCreate, ProductUpdate, Token, User, UserCreate, Order, OrderCreate
 from app.rate_limiter import FixedWindowRateLimiter
 from app.security import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
@@ -60,7 +60,7 @@ app = FastAPI(
 async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail, "code": exc.code},
+        content={"detail": exc.detail, "code": exc.code, **exc.extra},
         headers=exc.headers,
     )
 
@@ -181,6 +181,31 @@ def delete_product(product_id: int) -> None:
         raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
     cache.clear()
 
+# ---------- Orders ----------
+
+@router.post("/orders", status_code=201)
+def create_order(data: OrderCreate, user: CurrentUser, response: Response) -> Order:
+    try:
+        order_id = repository.place_order(user.id, data.items)
+    except repository.ProductNotFoundError as error:
+        raise APIError(
+            422, "product_not_found", f"Product {error.product_id} does not exist"
+        ) from None
+    except repository.InsufficientStockError as error:
+        raise APIError(
+            409,
+            "insufficient_stock",
+            f"Not enough stock for product {error.product_id}",
+            extra={
+                "product_id": error.product_id,
+                "requested": error.requested,
+                "available": error.available,
+            },
+        ) from None
+
+    cache.clear()
+    response.headers["Location"] = f"{API_PREFIX}/orders/{order_id}"
+    return repository.get_order(order_id)
 
 # ---------- Authentication ----------
 

@@ -1,5 +1,5 @@
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -55,3 +55,45 @@ class Token(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     expires_in: int
+
+MAX_QUANTITY_PER_PRODUCT = 100
+MAX_LINES_PER_ORDER = 50
+
+
+class OrderItemCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: int = Field(gt=0)
+    quantity: int = Field(ge=1, le=MAX_QUANTITY_PER_PRODUCT)
+
+
+class OrderCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_LINES_PER_ORDER)
+
+    @model_validator(mode="after")
+    def merge_duplicate_products(self):
+        merged: dict[int, int] = {}
+        for item in self.items:
+            merged[item.product_id] = merged.get(item.product_id, 0) + item.quantity
+        if any(quantity > MAX_QUANTITY_PER_PRODUCT for quantity in merged.values()):
+            raise ValueError(f"Total quantity per product cannot exceed {MAX_QUANTITY_PER_PRODUCT}")
+        self.items = [OrderItemCreate(product_id=p, quantity=q) for p, q in merged.items()]
+        return self
+
+
+class OrderItem(BaseModel):
+    product_id: int
+    product_name: str
+    unit_price_paise: int
+    quantity: int
+    line_total_paise: int
+
+
+class Order(BaseModel):
+    id: UUID
+    user_id: UUID
+    status: Literal["pending", "confirmed", "shipped", "delivered", "cancelled"]
+    items: list[OrderItem]
+    total_paise: int
+    created_at: datetime
+    updated_at: datetime
