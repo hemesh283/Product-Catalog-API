@@ -1,0 +1,97 @@
+# API testing examples for orders.
+# Open in VS Code with the "REST Client" extension (humao.rest-client).
+#
+# Run from top to bottom: later requests use the tokens and the order id from
+# earlier ones. The API allows 10 requests a minute, so pause if you get a 429.
+#
+# You need an admin (docker compose exec api python -m app.create_admin admin@example.com)
+# and the regular user that docs/auth.http registers.
+# Don't commit real passwords to this file.
+
+@baseUrl = http://localhost:8080/api
+@userEmail = demo-user@example.com
+@userPassword = correct-horse-battery
+@adminEmail = admin@example.com
+@adminPassword = change-me
+
+@userToken = {{userLogin.response.body.$.access_token}}
+@adminToken = {{adminLogin.response.body.$.access_token}}
+@orderId = {{order.response.body.$.id}}
+
+### Log in as the customer
+# @name userLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/x-www-form-urlencoded
+
+username={{userEmail}}&password={{userPassword}}
+
+### Log in as the admin
+# @name adminLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/x-www-form-urlencoded
+
+username={{adminEmail}}&password={{adminPassword}}
+
+### Place an order: 201 with a Location header
+# @name order
+POST {{baseUrl}}/orders
+Authorization: Bearer {{userToken}}
+Content-Type: application/json
+
+{"items": [{"product_id": 1, "quantity": 2}, {"product_id": 2, "quantity": 1}]}
+
+### Not enough stock for product 3: 409, and product 1 is not deducted either
+# (if product 3 has 100 or more in stock, this succeeds instead)
+POST {{baseUrl}}/orders
+Authorization: Bearer {{userToken}}
+Content-Type: application/json
+
+{"items": [{"product_id": 1, "quantity": 1}, {"product_id": 3, "quantity": 100}]}
+
+### Trying to set the price: 422 (unknown field)
+POST {{baseUrl}}/orders
+Authorization: Bearer {{userToken}}
+Content-Type: application/json
+
+{"items": [{"product_id": 1, "quantity": 1, "price_paise": 1}]}
+
+### My order history: 200, newest first
+GET {{baseUrl}}/orders?limit=5
+Authorization: Bearer {{userToken}}
+
+### My order: 200
+GET {{baseUrl}}/orders/{{orderId}}
+Authorization: Bearer {{userToken}}
+
+### Someone else's order (the admin didn't place it): 404, as if it didn't exist
+GET {{baseUrl}}/orders/{{orderId}}
+Authorization: Bearer {{adminToken}}
+
+### A customer on an admin route: 403 admin_required
+GET {{baseUrl}}/admin/orders
+Authorization: Bearer {{userToken}}
+
+### Admin: all pending orders, with customer emails
+GET {{baseUrl}}/admin/orders?status=pending
+Authorization: Bearer {{adminToken}}
+
+### Admin: skip a step, pending to shipped: 409 invalid_status_transition
+PATCH {{baseUrl}}/admin/orders/{{orderId}}
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{"status": "shipped"}
+
+### Admin: confirm: 200
+PATCH {{baseUrl}}/admin/orders/{{orderId}}
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{"status": "confirmed"}
+
+### Admin: cancel: 200, and the stock is returned
+PATCH {{baseUrl}}/admin/orders/{{orderId}}
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{"status": "cancelled"}
