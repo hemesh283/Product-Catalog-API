@@ -97,3 +97,10 @@ class Order(BaseModel):
     total_paise: int
     created_at: datetime
     updated_at: datetime
+
+class OrderSummary(BaseModel):
+    id: UUID
+    status: Literal["pending", "confirmed", "shipped", "delivered", "cancelled"]
+    item_count: int
+    total_paise: int
+    created_at: datetime

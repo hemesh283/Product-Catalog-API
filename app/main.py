@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from typing import Annotated, Callable
-
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from uuid import UUID
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, Query
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from app.auth import CurrentUser, get_current_user, require_admin
@@ -16,7 +16,7 @@ from app.errors import APIError
 from app import repository
 from app.cache import TTLCache
 from app.db import pool, run_migrations
-from app.models import Product, ProductCreate, ProductUpdate, Token, User, UserCreate, Order, OrderCreate
+from app.models import Product, ProductCreate, ProductUpdate, Token, User, UserCreate, Order, OrderCreate, OrderSummary
 from app.rate_limiter import FixedWindowRateLimiter
 from app.security import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
@@ -205,7 +205,23 @@ def create_order(data: OrderCreate, user: CurrentUser, response: Response) -> Or
 
     cache.clear()
     response.headers["Location"] = f"{API_PREFIX}/orders/{order_id}"
-    return repository.get_order(order_id)
+    return repository.get_order_for_user(order_id, user.id)
+
+@router.get("/orders")
+def list_my_orders(
+    user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[OrderSummary]:
+    return repository.list_orders_for_user(user.id, limit, offset)
+
+
+@router.get("/orders/{order_id}")
+def get_my_order(order_id: UUID, user: CurrentUser) -> Order:
+    order = repository.get_order_for_user(order_id, user.id)
+    if order is None:
+        raise APIError(404, "order_not_found", "Order not found")
+    return order
 
 # ---------- Authentication ----------
 

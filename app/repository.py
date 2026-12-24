@@ -1,7 +1,7 @@
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
 
 from app.db import pool
-from app.models import Category, Product, ProductCreate, User, OrderItem, Order, OrderItemCreate
+from app.models import Category, Product, ProductCreate, User, OrderItem, Order, OrderItemCreate, OrderSummary
 from uuid import UUID
 
 PRODUCT_SELECT = """
@@ -217,21 +217,48 @@ def _to_order(order: dict, items: list[dict]) -> Order:
     return Order(**order, items=lines, total_paise=sum(line.line_total_paise for line in lines))
 
 
-def get_order(order_id: UUID) -> Order | None:
+def _load_order(conn, order: dict | None) -> Order | None:
+    if order is None:
+        return None
+    items = conn.execute(
+        """
+        SELECT product_id, product_name, unit_price_paise, quantity
+        FROM order_items
+        WHERE order_id = %s
+        ORDER BY product_id
+        """,
+        (order["id"],),
+    ).fetchall()
+    return _to_order(order, items)
+
+
+def get_order_for_user(order_id: UUID, user_id: UUID) -> Order | None:
     with pool.connection() as conn:
         order = conn.execute(
-            "SELECT id, user_id, status, created_at, updated_at FROM orders WHERE id = %s",
-            (order_id,),
-        ).fetchone()
-        if order is None:
-            return None
-        items = conn.execute(
             """
-            SELECT product_id, product_name, unit_price_paise, quantity
-            FROM order_items
-            WHERE order_id = %s
-            ORDER BY product_id
+            SELECT id, user_id, status, created_at, updated_at
+            FROM orders
+            WHERE id = %s AND user_id = %s
             """,
-            (order_id,),
+            (order_id, user_id),
+        ).fetchone()
+        return _load_order(conn, order)
+
+
+def list_orders_for_user(user_id: UUID, limit: int, offset: int) -> list[OrderSummary]:
+    with pool.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT o.id, o.status, o.created_at,
+                   SUM(oi.quantity) AS item_count,
+                   SUM(oi.quantity::bigint * oi.unit_price_paise) AS total_paise
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            WHERE o.user_id = %s
+            GROUP BY o.id
+            ORDER BY o.created_at DESC, o.id
+            LIMIT %s OFFSET %s
+            """,
+            (user_id, limit, offset),
         ).fetchall()
-    return _to_order(order, items)
+    return [OrderSummary(**row) for row in rows]
