@@ -161,29 +161,26 @@ class InsufficientStockError(Exception):
 
 
 def place_order(user_id: UUID, items: list[OrderItemCreate]) -> UUID:
+    # Every order locks products in the same order, so two orders can't deadlock.
+    ordered_items = sorted(items, key=lambda item: item.product_id)
+
     with pool.connection() as conn:
         with conn.transaction():
             lines = []
-            for item in items:
+            for item in ordered_items:
                 product = conn.execute(
                     """
-                    SELECT id, name, price_paise, stock
-                    FROM products
-                    WHERE id = %s AND deleted_at IS NULL
+                    UPDATE products
+                    SET stock = stock - %(quantity)s, updated_at = now()
+                    WHERE id = %(product_id)s
+                      AND deleted_at IS NULL
+                      AND stock >= %(quantity)s
+                    RETURNING id, name, price_paise
                     """,
-                    (item.product_id,),
+                    item.model_dump(),
                 ).fetchone()
                 if product is None:
-                    raise ProductNotFoundError(item.product_id)
-                if product["stock"] < item.quantity:
-                    raise InsufficientStockError(item.product_id, item.quantity, product["stock"])
-
-                # Step 3, deliberately naive: the new value is calculated in Python
-                # from the stock read above. Step 4 replaces this.
-                conn.execute(
-                    "UPDATE products SET stock = %s, updated_at = now() WHERE id = %s",
-                    (product["stock"] - item.quantity, item.product_id),
-                )
+                    _raise_why_not_deducted(conn, item)
                 lines.append((product, item.quantity))
 
             order = conn.execute(
@@ -200,6 +197,16 @@ def place_order(user_id: UUID, items: list[OrderItemCreate]) -> UUID:
                     (order["id"], product["id"], product["name"], product["price_paise"], quantity),
                 )
     return order["id"]
+
+
+def _raise_why_not_deducted(conn, item: OrderItemCreate) -> None:
+    row = conn.execute(
+        "SELECT stock FROM products WHERE id = %s AND deleted_at IS NULL",
+        (item.product_id,),
+    ).fetchone()
+    if row is None:
+        raise ProductNotFoundError(item.product_id)
+    raise InsufficientStockError(item.product_id, item.quantity, row["stock"])
 
 
 def _to_order(order: dict, items: list[dict]) -> Order:
