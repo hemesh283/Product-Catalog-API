@@ -3,8 +3,9 @@ from threading import Barrier
 
 import pytest
 
-from app import repository
+from app import main, repository
 from app.db import pool
+from app.rate_limiter import FixedWindowRateLimiter
 
 BUYERS = 5
 ROUNDS = 5
@@ -60,3 +61,17 @@ def test_cancelling_twice_returns_stock_once(client, round_number):
 
     assert sorted(response.status_code for response in responses) == [200, 409]
     assert repository.get_product(PRODUCT_ID).stock == stock_before
+
+def test_twenty_buyers_for_five_units(client, monkeypatch):
+    # 20 requests from one address would hit the limit of 10, so raise it for this test only.
+    monkeypatch.setattr(main, "rate_limiter", FixedWindowRateLimiter(limit=100, window_seconds=60))
+    with pool.connection() as conn:
+        conn.execute("UPDATE products SET stock = 5 WHERE id = %s", (PRODUCT_ID,))
+
+    body = {"items": [{"product_id": PRODUCT_ID, "quantity": 1}]}
+    responses = order_at_the_same_moment(client, [body] * 20)
+
+    statuses = [response.status_code for response in responses]
+    assert statuses.count(201) == 5
+    assert statuses.count(409) == 15
+    assert repository.get_product(PRODUCT_ID).stock == 0
