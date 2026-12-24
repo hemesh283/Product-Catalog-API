@@ -3,6 +3,7 @@
 A small product catalog built to learn backend and DevOps fundamentals end to end: a FastAPI service backed by **PostgreSQL**, with **JWT authentication** and **admin/user roles**, a hand-built **TTL cache** and **fixed-window rate limiter**, a plain HTML/JS **frontend**, an **nginx reverse proxy**, and **Docker Compose** to run it all.
 
 - **Authentication and authorization**: registration, login, argon2id password hashing, JWT access tokens, `user` and `admin` roles; reading needs a login, writing needs an admin
+- **Orders**: placed in one database transaction, with stock deducted safely even when many people buy the last unit at once; order history for customers, status management for admins
 - **PostgreSQL storage** with migrations, foreign keys, constraints, soft delete and an index on `category_id`
 - **CRUD API**: create, list (optionally by category), read, update price, delete
 - **In-memory cache** with a 30-second TTL (`X-Cache: HIT` / `MISS`), cleared on every write
@@ -10,11 +11,11 @@ A small product catalog built to learn backend and DevOps fundamentals end to en
 - **Frontend** that makes caching and rate limiting visible: cache badges, response times, a rate-limit countdown and a live "fire 11 requests" demo
 - **nginx** in front: serves the frontend, proxies `/api/...` to FastAPI, and passes the real client IP to the rate limiter
 - **Apache** as an optional, alternative reverse proxy on port 8081, for comparing the two side by side
-- **84 pytest tests**: unit tests plus API and auth tests against a real PostgreSQL test database, with an injectable fake clock
+- **155 pytest tests**: unit tests plus API, auth, order and concurrency tests against a real PostgreSQL test database, with an injectable fake clock
 
 The goal is not complexity. It is to implement each concept correctly, understand every line, and prove the behaviour with tests.
 
-**Authentication and authorization are written up in [`docs/AUTH.md`](docs/AUTH.md). Database design and the indexing experiment are in [`docs/DATABASE.md`](docs/DATABASE.md).**
+**Orders, transactions and concurrency are written up in [`docs/ORDERS.md`](docs/ORDERS.md). Authentication and authorization are in [`docs/AUTH.md`](docs/AUTH.md). Database design and the indexing experiment are in [`docs/DATABASE.md`](docs/DATABASE.md).**
 
 ---
 
@@ -22,8 +23,9 @@ The goal is not complexity. It is to implement each concept correctly, understan
 
 | Area | Details |
 | --- | --- |
-| API | `GET/POST /api/products`, `GET/PATCH/DELETE /api/products/{id}`, `?category_id=` filter; `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`; `GET /health` for infrastructure only |
+| API | `GET/POST /api/products`, `GET/PATCH/DELETE /api/products/{id}`, `?category_id=` filter; `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`; `/api/orders` and `/api/admin/orders`; `GET /health` for infrastructure only |
 | Auth | argon2id password hashes, HS256 JWT access tokens (12 h), `user`/`admin` roles read from the database on every request, errors with stable `code`s |
+| Orders | One transaction per order, conditional `UPDATE` against overselling, fixed lock order against deadlocks, price copied at purchase, strict status rules, stock returned on cancellation |
 | Database | PostgreSQL 19, `categories` + `products` with a foreign key, `users` with a role enum and a case-insensitive unique email, `CHECK` and `NOT NULL` constraints, identity primary keys, soft delete, index on `category_id` |
 | Migrations | Numbered SQL files applied once each at startup by a small runner, recorded in `schema_migrations` |
 | Validation | Pydantic request and response models; unknown request fields rejected; database constraints as a second line of defence |
@@ -32,7 +34,7 @@ The goal is not complexity. It is to implement each concept correctly, understan
 | Frontend | Login form, product grid, detail view (hash routing), cache badge with response time, rate-limit countdown, live demo button |
 | Reverse proxy | nginx (default, port 8080) or Apache (optional profile, port 8081) serves static files and forwards `/api/...`; neither the API nor the database port is published |
 | Containers | Multi-stage API image (test and runtime targets), nginx image, PostgreSQL with a named volume, Compose with health-based startup order |
-| Tests | 84 tests, run inside a container against a separate `catalog_test` database |
+| Tests | 155 tests, run inside a container against a separate `catalog_test` database |
 
 ---
 
@@ -54,7 +56,7 @@ flowchart LR
     DB --- Volume[["named volume db-data"]]
 ```
 
-Inside the API, every request passes through the rate limiter, then authentication and authorization, then the cache, before any SQL runs:
+Inside the API, every request passes through the rate limiter, then authentication and authorization. Product requests then follow this path (orders skip the cache, see [Orders](#orders)):
 
 ```mermaid
 flowchart TD
@@ -93,13 +95,15 @@ product-catalog-api/
 │   ├── security.py          # password hashing (argon2id) and JWT create/decode
 │   ├── auth.py              # get_current_user, require_admin (FastAPI dependencies)
 │   ├── errors.py            # APIError: an HTTPException with a stable code
+│   ├── order_rules.py       # which order status changes are allowed
 │   ├── create_admin.py      # CLI: create or promote an admin
 │   └── migrations/
 │       ├── 001_create_tables.sql
 │       ├── 002_seed_products.sql
 │       ├── 003_add_soft_delete.sql
 │       ├── 004_add_category_index.sql
-│       └── 005_create_users.sql
+│       ├── 005_create_users.sql
+│       └── 006_create_orders.sql
 ├── frontend/
 │   ├── index.html
 │   ├── styles.css
@@ -115,6 +119,8 @@ product-catalog-api/
 │   ├── conftest.py          # FakeClock, test database setup, truncate-and-re-seed, admin client
 │   ├── test_api.py          # 42 HTTP-level tests, including CRUD and the category filter
 │   ├── test_auth.py         # 29 authentication and authorization tests
+│   ├── test_orders.py       # 55 order tests: stock, rollback, ownership, admin, status rules
+│   ├── test_orders_concurrency.py # 16 tests with truly simultaneous requests
 │   ├── test_cache.py        # 7 TTLCache unit tests
 │   └── test_rate_limiter.py # 6 rate limiter unit tests
 ├── scripts/
@@ -123,6 +129,8 @@ product-catalog-api/
 ├── docs/
 │   ├── AUTH.md              # authentication and authorization write-up
 │   ├── auth.http            # API testing examples for VS Code REST Client
+│   ├── ORDERS.md            # orders, transactions and concurrency write-up
+│   ├── orders.http          # order API examples for VS Code REST Client
 │   ├── DATABASE.md          # database design and indexing write-up
 │   └── screenshots/
 ├── Dockerfile               # API image: base, test, runtime stages
@@ -227,6 +235,12 @@ All routes live under `/api`, except `/health`. **Every product route needs a be
 | `POST /api/products` | Admin | `name`, `category_id`, `description`, `price_paise`, `stock` (default 0), `image_url` | 201 + `Location: /api/products/{id}` | 401, 403 `admin_required`, 422 invalid body, unknown fields or unknown `category_id` |
 | `PATCH /api/products/{id}` | Admin | `{"price_paise": 189900}` | 200, updated product | 401, 403, 404, 422 (only `price_paise` is accepted) |
 | `DELETE /api/products/{id}` | Admin | | 204, no body | 401, 403, 404 (also when already deleted) |
+| `POST /api/orders` | Logged in | `{"items": [{"product_id": 1, "quantity": 2}]}` | 201 + `Location`, the full order | 401, 403, 409 `insufficient_stock`, 422 `product_not_found` or invalid body |
+| `GET /api/orders?limit=20&offset=0` | Logged in | | 200, your own orders, newest first | 401, 403, 422 |
+| `GET /api/orders/{id}` | Owner | | 200 | 401, 403, 404 `order_not_found` (also for someone else's order), 422 |
+| `GET /api/admin/orders?status=pending` | Admin | | 200, all orders with customer emails | 401, 403, 422 |
+| `GET /api/admin/orders/{id}` | Admin | | 200, any order | 401, 403, 404, 422 |
+| `PATCH /api/admin/orders/{id}` | Admin | `{"status": "confirmed"}` | 200, the updated order | 401, 403, 404, 409 `invalid_status_transition`, 422 |
 | `GET /health` | Anyone | | `{"status": "ok"}` | Not exposed through nginx |
 
 The rate-limit response:
@@ -348,6 +362,54 @@ curl -i -X DELETE $API/products/8 -H "Authorization: Bearer $ADMIN_TOKEN"
 
 ---
 
+## Orders
+
+Full write-up, with the race conditions found, the alternatives compared and every decision: **[`docs/ORDERS.md`](docs/ORDERS.md)**.
+
+```mermaid
+flowchart TD
+    R["POST /api/orders"] --> V["Validate, merge duplicates, sort by product_id"]
+    V --> B["BEGIN"]
+    B --> U["For each product: UPDATE stock WHERE stock >= quantity"]
+    U -->|"a product is missing or short"| RB["ROLLBACK: nothing changed"]
+    RB --> E["422 product_not_found or 409 insufficient_stock"]
+    U -->|"all deducted"| I["INSERT order and order_items, with copied prices"]
+    I --> C["COMMIT"]
+    C --> CC["Clear the product cache"]
+    CC --> OK["201 with the full order"]
+```
+
+| Question | Answer |
+| --- | --- |
+| What if several people buy the last unit at once? | One gets a 201, the rest a 409. The check and the deduction are one statement. A buyer who had to wait is re-checked against the newest stock |
+| What if one product in an order is out of stock? | The whole transaction rolls back, including products already deducted |
+| What if two orders contain the same products in opposite order? | Every order locks products in `product_id` order, so they can't deadlock |
+| What if a price changes later? | Nothing. The price and name are copied into `order_items` at purchase |
+| What if an order is cancelled? | Only an admin can, and only before shipping. The stock returns in the same transaction |
+| Can I open someone else's order? | No, it returns the same 404 as an order that doesn't exist |
+
+Allowed status changes: `pending` → `confirmed` → `shipped` → `delivered`, and `pending` or `confirmed` → `cancelled`.
+
+### Order examples
+
+The same requests are in **[`docs/orders.http`](docs/orders.http)**. Set `API`, `TOKEN` and `ADMIN_TOKEN` as in the [authentication examples](#api-testing-examples).
+
+```bash
+# Place an order: 201 with a Location header
+curl -i -X POST $API/orders -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"items": [{"product_id": 1, "quantity": 2}, {"product_id": 2, "quantity": 1}]}'
+
+# My orders, newest first
+curl -s "$API/orders?limit=5" -H "Authorization: Bearer $TOKEN"
+
+# Admin: all pending orders, then confirm one (use an id from the list)
+curl -s "$API/admin/orders?status=pending" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -s -X PATCH $API/admin/orders/ORDER_ID -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d '{"status": "confirmed"}'
+```
+
+---
+
 ## Database
 
 Full write-up, including the schema diagram and the indexing experiment: **[`docs/DATABASE.md`](docs/DATABASE.md)**.
@@ -356,7 +418,7 @@ Full write-up, including the schema diagram and the indexing experiment: **[`doc
 | --- | --- |
 | Connection | psycopg 3 driver, a connection pool (1-5 connections) opened at startup in FastAPI's `lifespan`; `DATABASE_URL` comes from `.env` through Compose |
 | Queries | All SQL is in `app/repository.py`, always with `%s` placeholders (never string formatting), which prevents SQL injection |
-| Schema | `categories` and `products` linked by a foreign key; identity primary keys; `CHECK (price_paise >= 0)`, `CHECK (stock >= 0)`, `NOT NULL` everywhere except `deleted_at`. `users` (migration 005): UUID primary key, `user_role` enum, `is_active`, unique index on `lower(email)` |
+| Schema | `categories` and `products` linked by a foreign key; identity primary keys; `CHECK (price_paise >= 0)`, `CHECK (stock >= 0)`, `NOT NULL` everywhere except `deleted_at`. `users` (migration 005): UUID primary key, `user_role` enum, `is_active`, unique index on `lower(email)`. `orders`, `order_items` and `order_statuses` (migration 006): see [`docs/ORDERS.md`](docs/ORDERS.md) |
 | Migrations | `app/migrations/NNN_*.sql`, applied in order at startup, each exactly once, each in its own transaction with its record in `schema_migrations` |
 | Soft delete | `DELETE` sets `deleted_at`; every read filters `deleted_at IS NULL` through one shared query |
 | Index | `idx_products_category_id` (migration 004). On a 200,000-row lab table it turned a full scan of 3,846 pages (20.9 ms) into an index scan of 1,403 pages (2.6 ms) for a rare category |
@@ -387,7 +449,7 @@ A cache keeps a copy of a result so the next identical request skips the work. H
 
 ### Invalidation
 
-Every successful `POST`, `PATCH` or `DELETE` calls `cache.clear()`. Writes are rare and reads are frequent, so an occasional cold cache is cheap, and no list or filtered list can ever be left stale. Changes made directly in `psql` bypass this and stay invisible for up to 30 seconds.
+Every successful product write, order and cancellation calls `cache.clear()` after its commit, because all of them change product data. Writes are rare and reads are frequent, so an occasional cold cache is cheap. Orders themselves are never cached: the key has no user in it, so one customer's history would be served to another. Changes made directly in `psql` bypass this and stay invisible for up to 30 seconds.
 
 ### Three cache layers in this project
 
@@ -439,20 +501,22 @@ API data is inserted with `textContent`, never `innerHTML`, so product text can 
 docker compose run --rm --build test
 ```
 
-84 tests, about 4 seconds, inside the `test` image on the Compose network:
+155 tests, about 6 seconds, inside the `test` image on the Compose network:
 
 | File | Tests | Covers |
 | --- | --- | --- |
 | `tests/test_api.py` | 42 | Endpoints, 404/422, caching and expiry, rate limiting, create (201, `Location`, invalid bodies, unknown category), update price and `updated_at`, soft delete (hidden, still in the table, can't be updated), category filter, cache invalidation on writes, a database `CHECK` constraint bypassing the API |
 | `tests/test_auth.py` | 29 | Registration, password storage (argon2id, unique salts), login (identical failure responses, case-insensitive email, disabled accounts), missing, expired, forged, `alg: none` and garbage tokens, user vs admin vs anonymous on every write, role and `is_active` read live from the database |
+| `tests/test_orders.py` | 55 | Placing orders, copied prices, insufficient stock, rollback, cache freshness, ownership, admin routes, all 25 status combinations, stock returned on cancellation |
+| `tests/test_orders_concurrency.py` | 16 | Simultaneous requests: five buyers for one unit, 20 buyers for five units, opposite product orders, two admins cancelling at once |
 | `tests/test_cache.py` | 7 | `TTLCache` directly |
 | `tests/test_rate_limiter.py` | 6 | Limiter directly, including separate counters per client |
 
 - **Separate database:** tests use `catalog_test` on the same server, so they never touch your real data. It is created automatically. A guard refuses to run unless the database name ends in `_test`.
-- **Isolation:** before each test, `TRUNCATE products, categories, users RESTART IDENTITY CASCADE` empties the tables and resets the id counters, then the seed migration runs again. Every test starts with products 1-7, and the next new id is always 8.
+- **Isolation:** before each test, `TRUNCATE order_items, orders, products, categories, users RESTART IDENTITY CASCADE` empties the tables and resets the id counters, then the seed migration runs again. Every test starts with products 1-7, and the next new id is always 8.
 - **Fake clock:** the cache and rate limiter are replaced per test with instances using a `FakeClock`, so expiry and windows are tested without waiting.
 - **Identities:** the default test client sends an **admin** token, because the product tests check product behaviour, not permissions. The auth tests choose an identity per request (`headers=bearer(user_token)`), or remove the header to act anonymously.
-- **Running `pytest` in a local venv** runs the 13 unit tests and skips the 71 database tests, with a message explaining how to run them.
+- **Running `pytest` in a local venv** runs the 13 unit tests and skips the 142 database tests, with a message explaining how to run them.
 
 ### Persistence check
 
@@ -554,6 +618,7 @@ Compose names images `...:${TAG:-dev}`, so a release build is `TAG=x.y.z docker 
 | `2.1.0` | PostgreSQL storage with migrations; create, update price and soft delete endpoints; category filter and index; tests against a real database; persistence check |
 | `2.2.0` | Optional Apache reverse proxy (profile `apache`, port 8081) with `X-Forwarded-For` overwriting; Uvicorn no longer sends a `Server` header |
 | `2.3.0` | Authentication and authorization: registration, login, argon2id hashing, JWT access tokens, `user`/`admin` roles, `users` table (migration 005), frontend login, error codes, `create_admin` script, 29 auth tests. **Clients must now send a bearer token to read products, and an admin token to write.** New required setting: `JWT_SECRET` |
+| `2.4.0` | Orders: `orders`, `order_items` and `order_statuses` tables (migration 006), transactional ordering with overselling and deadlock protection, order history, admin order management, 71 order tests |
 
 ---
 
@@ -565,6 +630,9 @@ Compose names images `...:${TAG:-dev}`, so a release build is `TAG=x.y.z docker 
 | Registration reveals existing emails | A duplicate email gets 409 | Email verification with a neutral response |
 | No password reset | There's no email sending | Time-limited reset links |
 | Token readable by page scripts | `sessionStorage` is reachable from JavaScript, so an XSS bug could steal a token | HttpOnly cookies, plus CSRF protection |
+| Repeating an order request creates two orders | There is no idempotency key | Accept an `Idempotency-Key` header and return the first order again |
+| No payment, and customers can't cancel | Outside the task | Time-limited stock reservations, and a customer cancel route while `pending` |
+| Stock on product pages can be briefly stale | A request that read just before a commit can cache its result just after the clear. Orders always check the database, so they are unaffected | Shorter TTL for stock, or versioned cache keys |
 | No category endpoints | Categories exist only through the seed migration | Add CRUD for `/api/categories` |
 | No pagination | `GET /api/products` returns every product | `?limit=&offset=` or cursor-based pagination |
 | Whole-cache invalidation | Any write clears every cached response | Targeted key deletion, or a shared cache with tagging |
