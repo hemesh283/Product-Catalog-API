@@ -42,3 +42,21 @@ def test_opposite_product_orders_do_not_deadlock(client, round_number):
     responses = order_at_the_same_moment(client, [earbuds_first, keyboard_first])
 
     assert [response.status_code for response in responses] == [201, 201]
+
+@pytest.mark.parametrize("round_number", range(ROUNDS))
+def test_cancelling_twice_returns_stock_once(client, round_number):
+    stock_before = repository.get_product(PRODUCT_ID).stock
+    order = client.post(
+        "/api/orders", json={"items": [{"product_id": PRODUCT_ID, "quantity": 2}]}
+    ).json()
+    barrier = Barrier(2)
+
+    def cancel(_):
+        barrier.wait()
+        return client.patch(f"/api/admin/orders/{order['id']}", json={"status": "cancelled"})
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(cancel, range(2)))
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    assert repository.get_product(PRODUCT_ID).stock == stock_before

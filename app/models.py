@@ -58,7 +58,7 @@ class Token(BaseModel):
 
 MAX_QUANTITY_PER_PRODUCT = 100
 MAX_LINES_PER_ORDER = 50
-
+OrderStatus = Literal["pending", "confirmed", "shipped", "delivered", "cancelled"]
 
 class OrderItemCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -92,7 +92,7 @@ class OrderItem(BaseModel):
 class Order(BaseModel):
     id: UUID
     user_id: UUID
-    status: Literal["pending", "confirmed", "shipped", "delivered", "cancelled"]
+    status: OrderStatus
     items: list[OrderItem]
     total_paise: int
     created_at: datetime
@@ -100,7 +100,15 @@ class Order(BaseModel):
 
 class OrderSummary(BaseModel):
     id: UUID
-    status: Literal["pending", "confirmed", "shipped", "delivered", "cancelled"]
+    status: OrderStatus
     item_count: int
     total_paise: int
     created_at: datetime
+
+class AdminOrderSummary(OrderSummary):
+    customer_email: str
+
+
+class OrderStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: OrderStatus

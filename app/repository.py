@@ -1,8 +1,9 @@
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
 
 from app.db import pool
-from app.models import Category, Product, ProductCreate, User, OrderItem, Order, OrderItemCreate, OrderSummary
+from app.models import Category, Product, ProductCreate, User, OrderItem, Order, OrderItemCreate, OrderSummary, AdminOrderSummary
 from uuid import UUID
+from app.order_rules import ALLOWED_TRANSITIONS
 
 PRODUCT_SELECT = """
     SELECT p.id, p.name, p.description, p.price_paise, p.stock, p.image_url,
@@ -262,3 +263,83 @@ def list_orders_for_user(user_id: UUID, limit: int, offset: int) -> list[OrderSu
             (user_id, limit, offset),
         ).fetchall()
     return [OrderSummary(**row) for row in rows]
+
+# ---------- Admin orders ----------
+
+class OrderNotFoundError(Exception):
+    pass
+
+
+class InvalidStatusTransitionError(Exception):
+    def __init__(self, current: str, requested: str) -> None:
+        super().__init__(current, requested)
+        self.current = current
+        self.requested = requested
+
+
+def get_order(order_id: UUID) -> Order | None:
+    with pool.connection() as conn:
+        order = conn.execute(
+            "SELECT id, user_id, status, created_at, updated_at FROM orders WHERE id = %s",
+            (order_id,),
+        ).fetchone()
+        return _load_order(conn, order)
+
+
+def list_all_orders(status: str | None, limit: int, offset: int) -> list[AdminOrderSummary]:
+    with pool.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT o.id, o.status, o.created_at, u.email AS customer_email,
+                   SUM(oi.quantity) AS item_count,
+                   SUM(oi.quantity::bigint * oi.unit_price_paise) AS total_paise
+            FROM orders o
+            JOIN users u ON u.id = o.user_id
+            JOIN order_items oi ON oi.order_id = o.id
+            WHERE %(status)s::text IS NULL OR o.status = %(status)s
+            GROUP BY o.id, u.email
+            ORDER BY o.created_at DESC, o.id
+            LIMIT %(limit)s OFFSET %(offset)s
+            """,
+            {"status": status, "limit": limit, "offset": offset},
+        ).fetchall()
+    return [AdminOrderSummary(**row) for row in rows]
+
+
+def change_order_status(order_id: UUID, new_status: str) -> Order:
+    with pool.connection() as conn:
+        with conn.transaction():
+            # The lock makes a second admin wait here, then read the new status.
+            order = conn.execute(
+                "SELECT status FROM orders WHERE id = %s FOR UPDATE",
+                (order_id,),
+            ).fetchone()
+            if order is None:
+                raise OrderNotFoundError(order_id)
+            if new_status not in ALLOWED_TRANSITIONS[order["status"]]:
+                raise InvalidStatusTransitionError(order["status"], new_status)
+
+            if new_status == "cancelled":
+                _return_stock(conn, order_id)
+            updated = conn.execute(
+                """
+                UPDATE orders SET status = %s, updated_at = now()
+                WHERE id = %s
+                RETURNING id, user_id, status, created_at, updated_at
+                """,
+                (new_status, order_id),
+            ).fetchone()
+            return _load_order(conn, updated)
+
+
+def _return_stock(conn, order_id: UUID) -> None:
+    # Same lock order as place_order, so the two can't deadlock.
+    items = conn.execute(
+        "SELECT product_id, quantity FROM order_items WHERE order_id = %s ORDER BY product_id",
+        (order_id,),
+    ).fetchall()
+    for item in items:
+        conn.execute(
+            "UPDATE products SET stock = stock + %s, updated_at = now() WHERE id = %s",
+            (item["quantity"], item["product_id"]),
+        )
