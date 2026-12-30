@@ -1,7 +1,8 @@
 // The product list, the product page and the rate limit button.
 
 import { fetchJson, RateLimitError } from "./api.js";
-import { formatPrice } from "./ui.js";
+import { createAddButton } from "./cart.js";
+import { createImage, createStockLabel, formatPrice } from "./ui.js";
 
 const MAX_DEMO_REQUESTS = 200;
 
@@ -33,22 +34,16 @@ function renderMeta({ cache, elapsedMs }) {
   metaEl.append(badge, `${elapsedMs} ms`);
 }
 
-function createImage(product) {
-  const img = document.createElement("img");
-  img.src = product.image_url;
-  img.alt = product.name;
-  img.loading = "lazy";
-  return img;
-}
-
 function renderGrid(products) {
   const grid = document.createElement("div");
   grid.className = "grid";
 
   for (const product of products) {
-    const card = document.createElement("a");
+    const card = document.createElement("div");
     card.className = "card";
-    card.href = `#/products/${product.id}`;
+
+    const link = document.createElement("a");
+    link.href = `#/products/${product.id}`;
 
     const body = document.createElement("div");
     body.className = "card-body";
@@ -61,7 +56,13 @@ function renderGrid(products) {
     price.textContent = formatPrice(product.price_paise);
 
     body.append(name, price);
-    card.append(createImage(product), body);
+    link.append(createImage(product), body);
+
+    const buy = document.createElement("div");
+    buy.className = "card-buy";
+    buy.append(createStockLabel(product.stock), createAddButton(product));
+
+    card.append(link, buy);
     grid.append(card);
   }
 
@@ -90,7 +91,11 @@ function renderDetail(product) {
   const description = document.createElement("p");
   description.textContent = product.description;
 
-  info.append(name, price, description);
+  const buy = document.createElement("div");
+  buy.className = "detail-buy";
+  buy.append(createStockLabel(product.stock), createAddButton(product));
+
+  info.append(name, price, description, buy);
   detail.append(createImage(product), info);
   viewEl.replaceChildren(back, detail);
 }

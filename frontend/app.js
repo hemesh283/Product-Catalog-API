@@ -2,6 +2,7 @@
 
 import { AuthError, clearToken, fetchJson, getToken, RateLimitError } from "./js/api.js";
 import { hideForms, sessionMessage, setUpForms, showLoginForm, showRegisterForm } from "./js/auth.js";
+import { openCart, setUpCart, showCart } from "./js/cart.js";
 import { setUpRateLimitButton, showProduct, showProductList } from "./js/products.js";
 
 const statusEl = document.getElementById("status");
@@ -10,6 +11,7 @@ const viewEl = document.getElementById("view");
 const catalogSection = document.getElementById("catalog");
 const sessionEl = document.getElementById("session");
 const sessionUserEl = document.getElementById("session-user");
+const cartCountEl = document.getElementById("cart-count");
 const logoutButton = document.getElementById("logout-button");
 
 let countdownTimer = null;
@@ -50,6 +52,7 @@ function showCatalog(user) {
   catalogSection.hidden = false;
   sessionEl.hidden = false;
   sessionUserEl.textContent = `Logged in as ${user.email} (${user.role})`;
+  openCart(user.id);
   router();
 }
 
@@ -79,6 +82,8 @@ async function router() {
   try {
     if (match) {
       await showProduct(match[1]);
+    } else if (location.hash === "#/cart") {
+      await showCart();
     } else {
       await showProductList();
     }
@@ -141,6 +146,7 @@ function showRateLimit(error) {
 // ---------- Start ----------
 
 setUpForms(start);
+setUpCart((count) => { cartCountEl.textContent = count; });
 setUpRateLimitButton();
 logoutButton.addEventListener("click", () => logout("You have been logged out."));
 window.addEventListener("hashchange", router);
