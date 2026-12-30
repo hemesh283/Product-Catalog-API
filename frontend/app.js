@@ -1,7 +1,7 @@
 // The starting point: starts the app, picks the page and handles errors.
 
 import { AuthError, clearToken, fetchJson, getToken, RateLimitError } from "./js/api.js";
-import { hideLoginForm, sessionMessage, setUpLoginForm, showLoginForm } from "./js/auth.js";
+import { hideForms, sessionMessage, setUpForms, showLoginForm, showRegisterForm } from "./js/auth.js";
 import { setUpRateLimitButton, showProduct, showProductList } from "./js/products.js";
 
 const statusEl = document.getElementById("status");
@@ -18,7 +18,7 @@ let countdownTimer = null;
 
 async function start() {
   if (!getToken()) {
-    showLogin();
+    showLoggedOut();
     return;
   }
   try {
@@ -34,15 +34,19 @@ async function start() {
   }
 }
 
-function showLogin(message = "") {
+function showLoggedOut(message = "") {
   stopCountdown();
   sessionEl.hidden = true;
   catalogSection.hidden = true;
-  showLoginForm(message);
+  if (location.hash === "#/register") {
+    showRegisterForm();
+  } else {
+    showLoginForm(message);
+  }
 }
 
 function showCatalog(user) {
-  hideLoginForm();
+  hideForms();
   catalogSection.hidden = false;
   sessionEl.hidden = false;
   sessionUserEl.textContent = `Logged in as ${user.email} (${user.role})`;
@@ -51,7 +55,7 @@ function showCatalog(user) {
 
 function logout(message) {
   clearToken();
-  showLogin(message);
+  showLoggedOut(message);
 }
 
 // ---------- Choosing the page ----------
@@ -59,6 +63,11 @@ function logout(message) {
 async function router() {
   stopCountdown();
   if (!getToken()) {
+    showLoggedOut();
+    return;
+  }
+  if (location.hash === "#/register") {
+    location.replace("#/"); // already logged in; this runs the router again
     return;
   }
 
@@ -131,7 +140,7 @@ function showRateLimit(error) {
 
 // ---------- Start ----------
 
-setUpLoginForm(start);
+setUpForms(start);
 setUpRateLimitButton();
 logoutButton.addEventListener("click", () => logout("You have been logged out."));
 window.addEventListener("hashchange", router);

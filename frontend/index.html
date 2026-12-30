@@ -28,6 +28,26 @@
         <button type="submit">Log in</button>
         <p id="login-error" class="login-error" role="alert"></p>
       </form>
+      <p class="switch">New here? <a href="#/register">Create an account</a></p>
+    </section>
+
+    <section id="register" class="login" hidden>
+      <h2>Create an account</h2>
+      <form id="register-form">
+        <label>Email
+          <input id="register-email" type="email" autocomplete="username" maxlength="254" required>
+        </label>
+        <label>Password
+          <input id="register-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+          <small>At least 8 characters</small>
+        </label>
+        <label>Repeat password
+          <input id="register-repeat" type="password" autocomplete="new-password" required>
+        </label>
+        <button type="submit">Create account</button>
+        <p id="register-error" class="login-error" role="alert"></p>
+      </form>
+      <p class="switch">Already have an account? <a href="#/">Log in</a></p>
     </section>
 
     <section id="catalog" hidden>
