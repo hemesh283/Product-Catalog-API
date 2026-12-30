@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from typing import Annotated, Callable
 from uuid import UUID
@@ -30,7 +31,7 @@ from app.security import (
 
 API_PREFIX = "/api"
 CACHE_TTL_SECONDS = 30
-RATE_LIMIT = 10
+RATE_LIMIT = int(os.environ.get("RATE_LIMIT", "10"))
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_EXEMPT_PATHS = {
     "/health",

@@ -28,10 +28,7 @@ a { color: inherit; text-decoration: none; }
 .demo { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 20px; }
 .demo button { padding: 8px 16px; border: 0; border-radius: 8px; background: #1d1d1f; color: #fff; font-weight: 600; cursor: pointer; }
 .demo button:disabled { opacity: 0.5; cursor: default; }
-.demo-results { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.demo-results li { padding: 4px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
-.demo-results li.ok { background: #d1f5dc; color: #116329; }
-.demo-results li.blocked { background: #fde2c8; color: #8a4b00; }
+.demo-results { margin: 0; font-size: 0.9rem; }
 [hidden] { display: none !important; }
 header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .session { display: flex; align-items: center; gap: 12px; font-size: 0.9rem; }
