@@ -6,8 +6,6 @@ import { createImage, createStockLabel, formatPrice } from "./ui.js";
 
 const MAX_PER_PRODUCT = 100; // the API's limit per product in one order
 
-const viewEl = document.getElementById("view");
-
 let storageKey = null; // set by openCart, so each user has their own cart
 let onChange = () => {}; // given by app.js, to update the count in the header
 
@@ -68,12 +66,15 @@ export function createAddButton(product) {
 
 // ---------- Cart page ----------
 
-export async function showCart() {
+export async function loadCart() {
   const { data: products } = await fetchJson("/api/products");
-  drawCart(products);
+  const page = document.createElement("div");
+  drawCart(page, products);
+  return { content: [page], meta: [] };
 }
 
-function drawCart(products) {
+// Fills the cart page. Also runs again after every change, without asking the API.
+function drawCart(page, products) {
   const heading = document.createElement("h2");
   heading.textContent = "Your cart";
 
@@ -86,7 +87,7 @@ function drawCart(products) {
     link.className = "text-link";
     link.textContent = "See all products";
     empty.append(link);
-    viewEl.replaceChildren(heading, empty);
+    page.replaceChildren(heading, empty);
     return;
   }
 
@@ -99,23 +100,24 @@ function drawCart(products) {
     if (product) {
       totalPaise += product.price_paise * quantity;
     }
-    list.append(createRow(id, product, quantity, products));
+    const redraw = () => drawCart(page, products);
+    list.append(createRow(id, product, quantity, redraw));
   }
 
   const total = document.createElement("p");
   total.className = "cart-total";
   total.textContent = `Total: ${formatPrice(totalPaise)}`;
 
-  viewEl.replaceChildren(heading, list, total);
+  page.replaceChildren(heading, list, total);
 }
 
-function createRow(id, product, quantity, products) {
+function createRow(id, product, quantity, redraw) {
   const row = document.createElement("li");
 
   // Save the new quantity, draw the cart again, and keep the keyboard focus on the same button.
   const change = (newQuantity, focusId) => {
     setQuantity(id, newQuantity);
-    drawCart(products);
+    redraw();
     document.getElementById(focusId)?.focus();
   };
 

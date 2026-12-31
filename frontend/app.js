@@ -2,8 +2,8 @@
 
 import { AuthError, clearToken, fetchJson, getToken, RateLimitError } from "./js/api.js";
 import { hideForms, sessionMessage, setUpForms, showLoginForm, showRegisterForm } from "./js/auth.js";
-import { openCart, setUpCart, showCart } from "./js/cart.js";
-import { setUpRateLimitButton, showProduct, showProductList } from "./js/products.js";
+import { loadCart, openCart, setUpCart } from "./js/cart.js";
+import { loadProduct, loadProductList, setUpRateLimitButton } from "./js/products.js";
 
 const statusEl = document.getElementById("status");
 const metaEl = document.getElementById("meta");
@@ -15,6 +15,7 @@ const cartCountEl = document.getElementById("cart-count");
 const logoutButton = document.getElementById("logout-button");
 
 let countdownTimer = null;
+let latestVisit = 0; // goes up by one every time the page changes
 
 // ---------- Starting and ending a session ----------
 
@@ -37,6 +38,7 @@ async function start() {
 }
 
 function showLoggedOut(message = "") {
+  latestVisit += 1; // ignore any page that is still loading
   stopCountdown();
   sessionEl.hidden = true;
   catalogSection.hidden = true;
@@ -74,21 +76,22 @@ async function router() {
     return;
   }
 
-  const match = location.hash.match(/^#\/products\/(\d+)$/);
+  latestVisit += 1;
+  const visit = latestVisit;
   statusEl.textContent = "Loading…";
   metaEl.replaceChildren();
   viewEl.replaceChildren();
 
   try {
-    if (match) {
-      await showProduct(match[1]);
-    } else if (location.hash === "#/cart") {
-      await showCart();
-    } else {
-      await showProductList();
-    }
+    const page = await loadPage();
+    if (visit !== latestVisit) return; // the person has moved on
+
     statusEl.textContent = "";
+    metaEl.replaceChildren(...page.meta);
+    viewEl.replaceChildren(...page.content);
   } catch (error) {
+    if (visit !== latestVisit) return;
+
     if (error instanceof AuthError) {
       logout(sessionMessage(error));
     } else if (error instanceof RateLimitError) {
@@ -97,6 +100,13 @@ async function router() {
       statusEl.textContent = `Could not load: ${error.message}`;
     }
   }
+}
+
+function loadPage() {
+  const match = location.hash.match(/^#\/products\/(\d+)$/);
+  if (match) return loadProduct(match[1]);
+  if (location.hash === "#/cart") return loadCart();
+  return loadProductList();
 }
 
 // ---------- "Too fast" countdown ----------

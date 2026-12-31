@@ -6,35 +6,32 @@ import { createImage, createStockLabel, formatPrice } from "./ui.js";
 
 const MAX_DEMO_REQUESTS = 200;
 
-const metaEl = document.getElementById("meta");
-const viewEl = document.getElementById("view");
 const demoButton = document.getElementById("demo-button");
 const demoResults = document.getElementById("demo-results");
 
-export async function showProductList() {
+// These load a page and hand its content back. The router decides whether to draw it.
+
+export async function loadProductList() {
   const result = await fetchJson("/api/products");
-  renderGrid(result.data);
-  renderMeta(result);
+  return { content: [createGrid(result.data)], meta: createMeta(result) };
 }
 
-export async function showProduct(id) {
+export async function loadProduct(id) {
   const result = await fetchJson(`/api/products/${id}`);
-  renderDetail(result.data);
-  renderMeta(result);
+  return { content: createDetail(result.data), meta: createMeta(result) };
 }
 
-function renderMeta({ cache, elapsedMs }) {
-  metaEl.replaceChildren();
+function createMeta({ cache, elapsedMs }) {
   if (!cache) {
-    return;
+    return [];
   }
   const badge = document.createElement("span");
   badge.className = cache === "HIT" ? "badge hit" : "badge miss";
   badge.textContent = `Cache ${cache}`;
-  metaEl.append(badge, `${elapsedMs} ms`);
+  return [badge, `${elapsedMs} ms`];
 }
 
-function renderGrid(products) {
+function createGrid(products) {
   const grid = document.createElement("div");
   grid.className = "grid";
 
@@ -66,10 +63,10 @@ function renderGrid(products) {
     grid.append(card);
   }
 
-  viewEl.replaceChildren(grid);
+  return grid;
 }
 
-function renderDetail(product) {
+function createDetail(product) {
   const back = document.createElement("a");
   back.href = "#/";
   back.className = "back";
@@ -97,7 +94,7 @@ function renderDetail(product) {
 
   info.append(name, price, description, buy);
   detail.append(createImage(product), info);
-  viewEl.replaceChildren(back, detail);
+  return [back, detail];
 }
 
 // ---------- Rate limit button ----------
